@@ -102,6 +102,58 @@ def _install_tool_verbs() -> None:
                 "reused" if reused else "installed", len(TOOL_VERB),
                 _display.get_tool_verb("edit_reflection_card"))
 
+
+# ── 工具行模板里的 `{tool}`（与上一条不是同一条路）──────────────────────────────
+# `run_turn_progress` 的进度行会先算 `get_tool_verb()` 再拼前缀，那条已经是中文；
+# 但 `BasePlatformAdapter.format_tool_event()`（QQ 等适配器的工具事件）**不查 verb**，
+# 直接把原始工具名塞进模板，渲染成「✏️ edit_reflection_card："卡名"」——owner 看到
+# 的一直是这条。`gateway.progress.tool_*` 三个模板的 `{tool}` 都在这里改。
+_VERB_TEMPLATE_KEYS = frozenset({
+    "gateway.progress.tool_preview",
+    "gateway.progress.tool_pending",
+    "gateway.progress.tool_verbose",
+})
+
+
+def _install_tool_verb_templates() -> None:
+    """把 `gateway.progress.tool_*` 模板里的 `{tool}` 换成中文动词。
+
+    只包 `t()` 出口，不落盘改核心。难点在于三个调用方都是
+    `from agent.i18n import t` 的**模块级绑定**，光换 `_i18n.t` 它们看不见，
+    得把这些模块里的名字一起 rebind。
+    """
+    try:
+        from agent import i18n as _i18n
+    except Exception as exc:          # 独立脚本 / 无 gateway 上下文
+        logger.debug("[KBWrite] tool verb template patch skipped: %s", exc)
+        return
+    if getattr(_i18n, "_kb_verb_tpl_patched", False):
+        return
+    orig = _i18n.t
+
+    def patched(key, lang=None, **kw):
+        if key in _VERB_TEMPLATE_KEYS:
+            tool = kw.get("tool")
+            if isinstance(tool, str) and tool in TOOL_VERB:
+                # 复用已注册的 pack：zh 给中文，en 给工具原名（维持现状）
+                verb = orig(f"display.verb.{tool}")
+                if not verb.startswith("display.verb."):
+                    kw["tool"] = verb
+        return orig(key, lang, **kw)
+
+    setattr(_i18n, "t", patched)
+    setattr(_i18n, "_kb_verb_tpl_patched", True)   # 热重载会重复走 register，只包一层
+    rebound = []
+    for mod_name in ("agent.display", "gateway.platforms.base", "gateway.run_turn_progress"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None and getattr(mod, "t", None) is orig:
+            setattr(mod, "t", patched)   # rebind 模块级绑定
+            rebound.append(mod_name.split(".")[-1])
+    logger.info("[KBWrite] tool verb templates patched (rebound: %s, probe: %r)",
+                ",".join(rebound) or "-",
+                patched("gateway.progress.tool_preview", emoji="✏️",
+                        tool="edit_reflection_card", preview="卡名"))
+
 # ── KB 规约路径（与 hermes-kb-reflection 保持一致，双根镜像） ──────────────────
 # 开源仓库版：路径不写死，由部署方用环境变量指定。生产环境里两处可指向同一个
 # inode（一个根是另一个的软链，2026-11-05 起双根同实体）。
@@ -2439,6 +2491,7 @@ REFLECTION_RULES = "## 知识库记录与维护\n\n" + REFLECTION_CONTENT_POLICY
 
 def register_write(ctx: Any) -> None:
     _install_tool_verbs()
+    _install_tool_verb_templates()
     _patch_toolsets_core()
     _patch_sop_fork()
     _patch_review_notify_tools()
