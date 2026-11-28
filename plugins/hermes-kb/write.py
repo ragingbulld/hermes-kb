@@ -120,14 +120,21 @@ DUP_THRESHOLD = float(os.environ.get("KB_WRITE_DUP_THRESHOLD") or "0.85")
 # 按大批量计费；engine 侧 reranker_max_candidates 也是 25，两边同时卡在这条线上。
 # 实测（16 张卡自检索）：只回 6 条时准确卡 12/16 过闸门，回满 25 条时 16/16。
 DUP_RERANK_TOP_N = int(os.environ.get("KB_WRITE_DUP_RERANK_TOP_N") or "25")
-# dry-run: 只记录「假如拦了会拦谁」，不真拒写。用于按用户规矩先标定阈值。
-DRY_RUN = (os.environ.get("KB_WRITE_DUP_DRY_RUN") or "").strip().lower() in ("1", "true", "yes", "on")
-# 查重命中后**不替模型下结论**：把高分候选（标题 + 正文片段 + 分数）回给模型，
-# 由模型判断「同一主题 → 不要重复沉淀 / 确为新主题 → 带 force=true 再写」。
-# 置 KB_WRITE_DUP_JUDGE=0 可退回旧的硬拒写语义。
+# 查重 query 取正文前多少字：全文会稀释，只取标题信息又不够。
+DUP_QUERY_BODY_CHARS = int(os.environ.get("KB_WRITE_DUP_QUERY_BODY_CHARS") or "600")
+# 命中后**不替模型下结论**：把候选（卡片标题 + 命中小节 + 片段 + 分数）回给模型，
+# 由模型判断「同主题 → 维护旧卡 / 确为新主题 → 带 force=true 再写」。
+# 判重本身不需要读盘——title / section / snippet 全在索引结果里。只有「真要删这张
+# 卡」才用得上文件级信息（confirm_title / h1_count），而 delete_reflection_card 自己
+# 会重算并在多 H1 时回报 h1_titles，所以这里只对前 JUDGE_H1_IO_N 个候选顺手读一次。
+# ⚠ 这是**读盘上限**，不是候选数量闸：候选照旧全给（数量闸 2026-10-28 已删，见
+# 「DUP_JUDGE_CANDIDATES=3 四处收敛」，别再加回来）。
+# 标定阈值也走这条：judge 模式本就不拒写，只回候选 = 天然的 dry-run，不必另设开关。
+# 置 KB_WRITE_DUP_JUDGE=0 可退回硬拒写语义。
 JUDGE_MODE = (os.environ.get("KB_WRITE_DUP_JUDGE") or "1").strip().lower() not in (
     "0", "false", "no", "off"
 )
+JUDGE_H1_IO_N = int(os.environ.get("KB_WRITE_DUP_JUDGE_IO_N") or "3")
 DUP_SNIPPET_CHARS = int(os.environ.get("KB_WRITE_DUP_SNIPPET_CHARS") or "400")
 
 # ── 内容原则：主线程、工具与收尾复查共用，避免各自维护相反规则 ──────────────
@@ -405,7 +412,7 @@ def _dedup_check(title: str, body: str) -> tuple[bool, list[dict], str]:
     if not eng:
         return False, [], "查重引擎不可用，已放行（fail-open）"
 
-    query = f"{title}\n{body[:600]}"
+    query = f"{title}\n{body[:DUP_QUERY_BODY_CHARS]}"
     try:
         # 名次交给 RRF，rerank 分只做阈值过滤（owner 2026-10-23 指令）。
         # 原先这里显式覆写成 rank_by="reranker"，与主检索路径（config.retrieval.rank_by
@@ -420,10 +427,11 @@ def _dedup_check(title: str, body: str) -> tuple[bool, list[dict], str]:
         logger.warning("[KBWrite] dedup search failed: %s", e)
         return False, [], f"查重检索异常（{e}），已放行"
 
-    # 同一张卡会被切成多个 chunk：**按文件聚合成一条，取 max(rerank) 与 max(rrf)**。
+    # 同一张卡会被切成多个 chunk：**按文件聚合成一条**，取 max(rerank) 与 max(rrf)。
     # 不能「碰巧先出现哪块就用哪块的分」—— 实测同一张卡两块分能差到跨过 0.85 门槛，
     # 用哪块纯粹由排序键决定，会把「该命中」变成「没命中」。
     # 聚合后：过闸门 = 这张卡最好的那块 rerank >= 阈值；名次 = 它的 max(rrf)。
+    # 卡片标题在这里只推导一次留档：初始化、更高分替换、下游候选三处共用。
     cards: dict[str, dict] = {}
     unscored = 0  # rerank 全挂时不能把「没分数」当成「0 分」静默吞掉
     for r in results or []:
@@ -436,62 +444,70 @@ def _dedup_check(title: str, body: str) -> tuple[bool, list[dict], str]:
             continue
         score = float(raw)
         rrf = float(r.get("rrf_score") or 0.0)
+        heading = r.get("heading_path") or ""
+        # title = 卡片 H1（判断「同不同题」看这个）；section = 命中的那一小节
+        # （判断「命中在讲什么」看这个）。分开给，模型不用从 heading_path 里拆。
+        card_title = _card_title_from_heading_path(heading, fp, r.get("h1") or "")
         cur = cards.get(fp)
         if cur is None:
             cards[fp] = {
                 "path": fp,
-                "heading": r.get("heading_path") or r.get("title") or "",
-                # score = 过滤用的 rerank 分（本卡最高那块）；rrf_score = 排序键，两者别混。
+                # score = 阈值过滤用的 rerank 分（本卡最高那块）；rrf_score = 排序键，别混。
                 "score": round(score, 4),
                 "rrf_score": round(rrf, 5),
-                # title = 卡片 H1（heading_path 第一段），section = 命中的那一小节。
-                # 只给 title 列（小节名）会让判重变成「靠猜」——模型看到候选叫
-                # 「3. 取标题的现役代码」，既判不了同不同题，也做不了 insert 前的同域核对。
-                "title": _card_title_from_heading_path(
-                    r.get("heading_path") or "", fp, r.get("h1") or ""
-                ),
-                # section = 命中处最深那一小节；命中在卡片级正文（卡里没有小节）时留空，
-                # 免得标题被复读一遍（旧实现回填 title 列，就是「title 与 section 同句」的来源）。
-                "section": _section_from_heading_path(
-                    r.get("heading_path") or "",
-                    _card_title_from_heading_path(
-                        r.get("heading_path") or "", fp, r.get("h1") or ""
-                    ),
-                ),
+                "heading": heading,
+                "title": card_title,
+                # section 留空 = 命中在卡片级正文（这张卡没有 ## 小节），不是字段缺失。
+                "section": _section_from_heading_path(heading, card_title),
                 "snippet": " ".join(str(r.get("content") or "").split())[:DUP_SNIPPET_CHARS],
+                "source": "semantic",
             }
             continue
         # 片段固定取「语义最贴的那块」（rerank 最高），名次用「RRF 最好的那块」。
         if score > cur["score"]:
             cur["score"] = round(score, 4)
-            cur["title"] = _card_title_from_heading_path(
-                r.get("heading_path") or "", fp, r.get("h1") or ""
-            )
-            cur["section"] = _section_from_heading_path(
-                r.get("heading_path") or "", cur["title"]
-            )
+            cur["heading"] = heading
+            cur["title"] = card_title
+            cur["section"] = _section_from_heading_path(heading, card_title)
             cur["snippet"] = " ".join(str(r.get("content") or "").split())[:DUP_SNIPPET_CHARS]
         if rrf > cur["rrf_score"]:
             cur["rrf_score"] = round(rrf, 5)
+
+    # 索引延迟兜底：刚写过的卡要等 watcher 切片（秒级）才能被检索到，同轮连写两张
+    # 同题卡会漏检。并进**同一张表、同一种形状**，不新增第二种记录：
+    # score 记 1.0（同题已确认，比任何 rerank 分都硬），rrf_score 记 inf 让它排最前。
+    _prune_recent()
+    for rec in _recent_writes.values():
+        if not _title_similar(title, rec["title"]):
+            continue
+        fp = rec["path"]
+        cur = cards.get(fp)
+        if cur is not None:          # 语义也命中同一张卡：抬分，保住已取到的片段
+            cur["score"] = 1.0
+            cur["rrf_score"] = float("inf")
+            cur["source"] = "semantic+recent"
+        else:
+            cards[fp] = {
+                "path": fp,
+                "score": 1.0,
+                "rrf_score": float("inf"),
+                "heading": rec["title"],
+                "title": rec["title"],
+                "section": "",
+                "snippet": "",
+                "source": "recent_inflight",
+            }
+        logger.info("[KBWrite] dedup caught by in-flight recent-write list: %r", title)
 
     hits = sorted(
         (c for c in cards.values() if c["score"] >= DUP_THRESHOLD),
         key=lambda c: c["rrf_score"],
         reverse=True,
     )
-
-    # 索引延迟兜底：刚写过的卡要等 watcher 切片（秒级）才能被检索到，
-    # 同轮内连写两张同题卡会漏检。进程内保留近 24h 的写入标题做近实时比对。
-    _prune_recent()
-    for rec in _recent_writes.values():
-        if _title_similar(title, rec["title"]):
-            hits.append({
-                "path": rec["path"],
-                "heading": rec["title"],
-                "score": 1.0,
-                "source": "recent_inflight",
-            })
-            logger.info("[KBWrite] dedup caught by in-flight recent-write list: %r", title)
+    # inf 只活在排序那一刻：JSON 不认 Infinity（会输出非法字面量），排完立刻归一成 None。
+    for c in hits:
+        if c["rrf_score"] == float("inf"):
+            c["rrf_score"] = None
 
     if hits:
         note = f"命中 {len(hits)} 张同题卡（阈值 {DUP_THRESHOLD}，按 rrf 排序）"
@@ -1396,29 +1412,36 @@ def save_reflection_handler(args: dict, **kw: Any) -> str:
         if JUDGE_MODE:
             best = hits[0]
             cands = []
-            for h in hits:
-                real = _resolve_existing_card_path(h.get("path") or "") or (h.get("path") or "")
-                h1s = _h1_titles_in_file(real) if real else []
-                cands.append({
+            for i, h in enumerate(hits):
+                item = {
                     # title = 卡片 H1（判断「同不同题」看这个）；section = 命中的那一小节
-                    # （判断「命中在讲什么」看这个）。分开给，模型不用从一段 heading_path 里拆。
+                    # （判断「命中在讲什么」看这个）。分开给，模型不用从 heading_path 里拆。
                     "title": (h.get("title") or h.get("heading") or "").strip(),
                     # section 为空 = 命中在整卡正文（这张卡没有 ## 小节），不是缺失字段。
                     "section": (h.get("section") or "").strip(),
                     "heading_path": h.get("heading") or "",
-                    # confirm_title = 文件首个 H1（delete 的校验口径）。多 H1 文件里它与 title
-                    # 可能不同，所以单独给出让模型直接抄，别自己拿 title 去猜。
-                    "confirm_title": h1s[0] if h1s else "",
-                    # h1_count > 1 = 这个 .md 里合了多张卡，delete 会连带删掉其它卡 → 必须告警。
-                    "h1_count": len(h1s),
-                    "other_titles": h1s[1:6],
                     # score 是 rerank 分（只决定「算不算同题」，阈值 0.85）；
                     # rrf_score 才决定名次，列表顺序就是它的降序。
                     "score": h.get("score"),
+                    # in-flight 命中没有真的 RRF 名次（排序后已归一成 null）
                     "rrf_score": h.get("rrf_score"),
                     "path": h.get("path") or "",
                     "snippet": str(h.get("snippet") or "")[:DUP_SNIPPET_CHARS],
-                })
+                }
+                if h.get("source") in ("recent_inflight", "semantic+recent"):
+                    item["note"] = "本轮/近 24h 刚写过，索引可能还没切片"
+                # 判重只要语义字段；文件级信息（confirm_title / h1_count）只有「真要删
+                # 这张卡」才用得上，所以只给前 JUDGE_H1_IO_N 个候选读盘。候选本身不截断。
+                if i < JUDGE_H1_IO_N:
+                    real = _resolve_existing_card_path(item["path"]) or item["path"]
+                    h1s = _h1_titles_in_file(real) if real else []
+                    # confirm_title = 文件首个 H1（delete 的校验口径）。多 H1 文件里它与 title
+                    # 可能不同，所以单独给出让模型直接抄，别自己拿 title 去猜。
+                    item["confirm_title"] = h1s[0] if h1s else ""
+                    # h1_count > 1 = 这个 .md 里合了多张卡，delete 会连带删掉其它卡 → 必须告警。
+                    item["h1_count"] = len(h1s)
+                    item["other_titles"] = h1s[1:6]
+                cands.append(item)
             logger.info(
                 "[KBWrite] dedup -> handed to AI for judgement: %r top(rrf)=%s candidates=%s",
                 title, best.get("rrf_score"),
@@ -1433,30 +1456,29 @@ def save_reflection_handler(args: dict, **kw: Any) -> str:
                 "message": (
                     f"查重命中 {len(hits)} 张候选，阈值 {DUP_THRESHOLD}；"
                     "title 为卡片标题，section 为命中小节，snippet 是片段；"
-                    "confirm_title 为整卡删除确认标题。读原文后判断。\n"
+                    f"只有前 {JUDGE_H1_IO_N} 个带 confirm_title（整卡删除确认标题）与 h1_count，"
+                    "其余候选要删就先 read_file 抄 H1。读原文后判断。\n"
                     + REFLECTION_CONTENT_POLICY
                 ),
             }, ensure_ascii=False)
-        if DRY_RUN:
-            logger.info("[KBWrite] DRY-RUN: would have rejected duplicate %r; hits=%s", title, hits)
-        else:
-            logger.info("[KBWrite] duplicate rejected: %r hit %s", title,
-                        [h.get("path") or h.get("existing_card") for h in hits])
-            best = hits[0]
-            existing = best.get("path") or best.get("existing_card") or ""
-            return json.dumps({
-                "success": False,
-                "duplicate": True,
-                "title": title,
-                "existing_card": existing,
-                "existing_heading": best.get("heading", ""),
-                "score": best["score"],
-                "all_hits": hits,
-                "message": (
-                    f"知识库已有同题卡（相似度 {best['score']}）：{existing}。"
-                    + REFLECTION_CONTENT_POLICY
-                ),
-            }, ensure_ascii=False)
+        # 走到这里 = JUDGE_MODE 关掉了，退回硬拒写语义。
+        logger.info("[KBWrite] duplicate rejected: %r hit %s", title,
+                    [h.get("path") or h.get("existing_card") for h in hits])
+        best = hits[0]
+        existing = best.get("path") or best.get("existing_card") or ""
+        return json.dumps({
+            "success": False,
+            "duplicate": True,
+            "title": title,
+            "existing_card": existing,
+            "existing_heading": best.get("heading", ""),
+            "score": best["score"],
+            "all_hits": hits,
+            "message": (
+                f"知识库已有同题卡（相似度 {best['score']}）：{existing}。"
+                + REFLECTION_CONTENT_POLICY
+            ),
+        }, ensure_ascii=False)
 
     # 落卡
     # title 归一：调用方常把分类前缀直接写进 title，而 H1 又要按 kind 拼一次 ——
@@ -2461,9 +2483,9 @@ def register_write(ctx: Any) -> None:
         emoji=TOOL_EMOJI["delete_reflection_card"],
     )
     logger.info(
-        "[KBWrite] registered save_reflection (dedup_threshold=%s, rerank_top_n=%s, dry_run=%s, "
+        "[KBWrite] registered save_reflection (dedup_threshold=%s, rerank_top_n=%s, "
         "judge_mode=%s, snippet_chars=%s)",
-        DUP_THRESHOLD, DUP_RERANK_TOP_N, DRY_RUN, JUDGE_MODE, DUP_SNIPPET_CHARS,
+        DUP_THRESHOLD, DUP_RERANK_TOP_N, JUDGE_MODE, DUP_SNIPPET_CHARS,
     )
     logger.info("[KBWrite] registered reflection maintenance tools for main AI and SOP fork "
                 "(find/insert/replace/delete; free-form content, guarded card deletion)")
