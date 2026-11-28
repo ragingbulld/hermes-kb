@@ -50,109 +50,84 @@ TOOL_EMOJI = {
     "delete_reflection_card": "🗑️",  # 垃圾桶：删卡（唯一不可恢复的出口）
 }
 
-# ── 工具行的中文动词（gateway / Desktop 显示成「✏️ 编辑反思卡 …」）──────────────
-# 工具行是 `f"{emoji} {verb}{connector}{preview}"`，`verb` 来自
-# `agent.display.get_tool_verb()`；而那个函数只对核心白名单 `_TOOL_VERB_TOOLS` 里的
-# 24 个内置工具查 catalog，插件工具一律返回 None → 回落到
-# `gateway.progress.tool_preview` 模板，渲染成「✏️ edit_reflection_card："卡名"」。
-# `register_tool()` 只有 `emoji=`，没有显示名字段，所以插件没法"登记"。
+# ── 工具行的中文名：一个目的，两个出口 ─────────────────────────────────────────
+# 工具行有两套渲染，**都得喂**，否则会出现「日志说好了、上屏还是英文」：
 #
-# 在这里补两层，都不落盘改核心：
-#   ① 名字并进白名单（换新 frozenset，不原地 mutate；进程重启后插件重新加载会再并一次，
-#      `hermes update` 覆盖不到）；
-#   ② 用公开的 `agent.i18n_layers.register_pack()` 注册 `display.verb.*`。
+#   ① 动词前缀路 `gateway/run_turn_progress.py`：先算 `get_tool_verb()`，再拼
+#      `f"{emoji} {verb}{connector}{preview}"`。而 `get_tool_verb()` 只认核心白名单
+#      `_TOOL_VERB_TOOLS`（24 个内置工具），插件工具恒返回 None。
+#   ② 模板路 `BasePlatformAdapter.format_tool_event()`：**不查 verb**，把原始工具名
+#      直接塞进 `gateway.progress.tool_*`（zh 模板 = `'{emoji} {tool}："{preview}"'`）。
+#      QQ / SnowLuma 走的是这条。
 #
-# 两种语言都得注册：`t()` 对未命中的 key 返回 **key 本身**，只注册 zh 时把
-# `display.language` 切到 en 会显示「✏️ display.verb.edit_reflection_card」，比现在更糟。
-# en 用工具原名，等于维持现状。
+# `register_tool()` 只有 `emoji=`、没有显示名字段，所以插件只能运行时补齐。
+# 三步都在 `_install_tool_labels()` 里，`TOOL_VERB` 是唯一真源（emoji 另有
+# `TOOL_EMOJI`，那是 registry 层的事，与这里无关）。
 TOOL_VERB = {
     "search_knowledge": ("检索知识库", "search_knowledge"),
     "save_reflection": ("沉淀反思卡", "save_reflection"),
     "edit_reflection_card": ("编辑反思卡", "edit_reflection_card"),
     "delete_reflection_card": ("删除反思卡", "delete_reflection_card"),
 }
-_VERB_PACK_SOURCE = "hermes-kb"
+_LABEL_SOURCE = "hermes-kb"
+# 这三个模块都写 `from agent.i18n import t`（**早绑定**）：只换 i18n.t 它们看不见，
+# 必须把这些模块属性一起 rebind，否则 patch 只对 `agent.i18n.t` 直调生效。
+_T_IMPORTERS = ("agent.display", "gateway.platforms.base", "gateway.run_turn_progress")
 
 
-def _install_tool_verbs() -> None:
-    """把四个 KB 工具接进 gateway 的友好标签链（白名单 + i18n pack）。"""
+def _install_tool_labels() -> None:
+    """把四个 KB 工具的中文名接进工具行：白名单 + i18n pack + 模板出口。"""
     try:
         from agent import display as _display
+        from agent import i18n as _i18n
         from agent import i18n_layers as _layers
     except Exception as exc:          # 独立脚本 / 无 gateway 上下文
-        logger.debug("[KBWrite] tool verb install skipped: %s", exc)
+        logger.debug("[KBWrite] tool labels skipped: %s", exc)
         return
+
+    # ① 过白名单门：换新 frozenset，不原地 mutate（插件每次加载再并一次，
+    #    `hermes update` 覆盖不到）
     names = frozenset(TOOL_VERB)
     if not names <= _display._TOOL_VERB_TOOLS:
         _display._TOOL_VERB_TOOLS = _display._TOOL_VERB_TOOLS | names
-    reused = any(getattr(p, "source", "") == _VERB_PACK_SOURCE for p in _layers._packs)
-    if not reused:                    # 热重载会重复走 register()，pack 只注册一次
-        _layers.register_pack(
-            "zh", "core",
-            {f"display.verb.{k}": v[0] for k, v in TOOL_VERB.items()},
-            source=_VERB_PACK_SOURCE,
-        )
-        _layers.register_pack(
-            "en", "core",
-            {f"display.verb.{k}": v[1] for k, v in TOOL_VERB.items()},
-            source=_VERB_PACK_SOURCE,
-        )
-    # probe 问的是「此刻在网关进程里真查一遍」的结果，不是刚写进去的那份
-    logger.info("[KBWrite] tool verbs %s for %d tools (probe: %r)",
-                "reused" if reused else "installed", len(TOOL_VERB),
-                _display.get_tool_verb("edit_reflection_card"))
 
+    # ② 文案：zh 给中文、en 给原名。两种语言都得注册 —— `t()` 未命中返回 **key 本身**，
+    #    只注册 zh 时语言一切到 en 就显示「display.verb.edit_reflection_card」，更糟。
+    if not any(getattr(p, "source", "") == _LABEL_SOURCE for p in _layers._packs):
+        for lang, idx in (("zh", 0), ("en", 1)):
+            _layers.register_pack(
+                lang, "core",
+                {f"display.verb.{k}": v[idx] for k, v in TOOL_VERB.items()},
+                source=_LABEL_SOURCE,
+            )
 
-# ── 工具行模板里的 `{tool}`（与上一条不是同一条路）──────────────────────────────
-# `run_turn_progress` 的进度行会先算 `get_tool_verb()` 再拼前缀，那条已经是中文；
-# 但 `BasePlatformAdapter.format_tool_event()`（QQ 等适配器的工具事件）**不查 verb**，
-# 直接把原始工具名塞进模板，渲染成「✏️ edit_reflection_card："卡名"」——owner 看到
-# 的一直是这条。`gateway.progress.tool_*` 三个模板的 `{tool}` 都在这里改。
-_VERB_TEMPLATE_KEYS = frozenset({
-    "gateway.progress.tool_preview",
-    "gateway.progress.tool_pending",
-    "gateway.progress.tool_verbose",
-})
+    # ③ 模板出口：`gateway.progress.tool_*` 的 `{tool}` 都是原始工具名，换成 ② 写进
+    #    pack 的那份文案（不另建表）。判前缀而非枚举 key，免得核心新增模板又漏。
+    if not getattr(_i18n, "_kb_tool_label_patched", False):
+        orig_t = _i18n.t
 
-
-def _install_tool_verb_templates() -> None:
-    """把 `gateway.progress.tool_*` 模板里的 `{tool}` 换成中文动词。
-
-    只包 `t()` 出口，不落盘改核心。难点在于三个调用方都是
-    `from agent.i18n import t` 的**模块级绑定**，光换 `_i18n.t` 它们看不见，
-    得把这些模块里的名字一起 rebind。
-    """
-    try:
-        from agent import i18n as _i18n
-    except Exception as exc:          # 独立脚本 / 无 gateway 上下文
-        logger.debug("[KBWrite] tool verb template patch skipped: %s", exc)
-        return
-    if getattr(_i18n, "_kb_verb_tpl_patched", False):
-        return
-    orig = _i18n.t
-
-    def patched(key, lang=None, **kw):
-        if key in _VERB_TEMPLATE_KEYS:
+        def t_labeled(key, lang=None, **kw):
             tool = kw.get("tool")
-            if isinstance(tool, str) and tool in TOOL_VERB:
-                # 复用已注册的 pack：zh 给中文，en 给工具原名（维持现状）
-                verb = orig(f"display.verb.{tool}")
-                if not verb.startswith("display.verb."):
+            if (isinstance(tool, str) and tool in TOOL_VERB
+                    and key.startswith("gateway.progress.tool_")):
+                verb = orig_t(f"display.verb.{tool}")
+                if not verb.startswith("display.verb."):   # pack 缺失时别把 key 印上屏
                     kw["tool"] = verb
-        return orig(key, lang, **kw)
+            return orig_t(key, lang, **kw)
 
-    setattr(_i18n, "t", patched)
-    setattr(_i18n, "_kb_verb_tpl_patched", True)   # 热重载会重复走 register，只包一层
-    rebound = []
-    for mod_name in ("agent.display", "gateway.platforms.base", "gateway.run_turn_progress"):
-        mod = sys.modules.get(mod_name)
-        if mod is not None and getattr(mod, "t", None) is orig:
-            setattr(mod, "t", patched)   # rebind 模块级绑定
-            rebound.append(mod_name.split(".")[-1])
-    logger.info("[KBWrite] tool verb templates patched (rebound: %s, probe: %r)",
-                ",".join(rebound) or "-",
-                patched("gateway.progress.tool_preview", emoji="✏️",
+        setattr(_i18n, "t", t_labeled)
+        setattr(_i18n, "_kb_tool_label_patched", True)   # 热重载会再走 register，只包一层
+        for mod_name in _T_IMPORTERS:
+            mod = sys.modules.get(mod_name)
+            if mod is not None and getattr(mod, "t", None) is orig_t:
+                setattr(mod, "t", t_labeled)
+
+    # probe 问「此刻真查一遍」：两个出口各打一条，都中文才算真接上
+    logger.info("[KBWrite] tool labels ready (verb=%r, line=%r)",
+                _display.get_tool_verb("edit_reflection_card"),
+                _i18n.t("gateway.progress.tool_preview", emoji="✏️",
                         tool="edit_reflection_card", preview="卡名"))
+
 
 # ── KB 规约路径（与 hermes-kb-reflection 保持一致，双根镜像） ──────────────────
 # 开源仓库版：路径不写死，由部署方用环境变量指定。生产环境里两处可指向同一个
@@ -2490,8 +2465,7 @@ REFLECTION_RULES = "## 知识库记录与维护\n\n" + REFLECTION_CONTENT_POLICY
 
 
 def register_write(ctx: Any) -> None:
-    _install_tool_verbs()
-    _install_tool_verb_templates()
+    _install_tool_labels()
     _patch_toolsets_core()
     _patch_sop_fork()
     _patch_review_notify_tools()
