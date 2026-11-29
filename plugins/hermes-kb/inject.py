@@ -7,7 +7,7 @@
     plugin_class.py    KBAutoInjectPlugin 类 + 单实例 plugin_instance
     registration.py    search_knowledge 的 schema 与 handler
     guard.py           kb_query 门禁（schema 注入 + dispatch 校验剥离）
-    resident.py        核心工具常驻（防「加载成功但注入全哑」）
+    pin.py             核心工具常驻（读写两侧共用一份，防「加载成功但注入全哑」）
 
 拆之前的形态是 1502 行单文件，上面这些职责全堆在 `__init__.py` 里。
 设计骨架没动：清单化投递、单池归一、fail-open 一个不少；账本整套删了，
@@ -15,14 +15,13 @@
 """
 
 import hashlib
-import sys
 from typing import Any
 
 from .guard import _install_schema_guard
 from .plugin_class import KBAutoInjectPlugin, plugin_instance
 from .plugin_common import logger
 from .registration import SEARCH_KB_SCHEMA, search_knowledge_handler
-from .resident import _ensure_core_resident
+from .pin import pin_core_tools
 from .sandbox import install_sandbox_rpc_scope, install_stub_kb_query_tolerance
 
 __all__ = [
@@ -37,6 +36,10 @@ __all__ = [
 # 合并进同一个包之前这行是 `from hermes_plugins.hermes_kb_write import TOOL_EMOJI`
 # 加一层 ImportError 兜底 —— 拆两个插件时只能软引用，现在同包直接取。
 _KB_TOOL_EMOJI_FALLBACK = {"search_knowledge": "📇"}
+
+# 读侧常驻名单。写侧三条在 `write.py::CORE_TOOL_NAMES`，两边各自 pin、共用一份
+# 实现 —— 失败域仍然隔离（读侧抛错不影响写侧），但不再有两份逻辑。
+_CORE_TOOLS = ("search_knowledge",)
 
 
 def _kb_tool_emoji(tool_name: str) -> str:
@@ -65,12 +68,11 @@ def register_inject(ctx: Any) -> None:
     #   · 给 stub 签名补可选 kb_query —— 模型照协议写也不撞 TypeError
     install_sandbox_rpc_scope()
     install_stub_kb_query_tolerance()
-    _ensure_core_resident()
-    # toolset 归属必须落在会话实际 enabled 的集合里。`memory` 在 gateway 的冻结
-    # launch policy（`session_policy.toolsets`）里不一定存在 —— 那样工具虽然注册成功、
-    # 判据也不可延迟，却永远进不了 `_select_tool_names`，模型侧就没有。
-    # `file` 的证据：gateway 的会话 pin 里 read_file/patch/write_file/search_files 全在，
-    # 说明 `file` 一定被 enable。
+    pin_core_tools(_CORE_TOOLS)
+    # `toolset` 是门票，但不是全部：`_select_tool_names()` 只取会话**冻结**的
+    # enabled toolsets 的 `resolve_toolset()` 并集。实测 tui/gui/cli/qqbot 四份集合
+    # 都含 `memory`（20/22/19/19 项），所以挂 `memory` 能被选到；而「不被折叠」和
+    # 「被选中」是两道独立的门，由 pin_core_tools 一次补齐。
     # 入口一：每 turn 提交用户原话。出口：llm_request 中间件贴进请求副本。
     ctx.register_hook("pre_llm_call", plugin_instance.handle_pre_llm_call)
     ctx.register_middleware("llm_request", plugin_instance.handle_llm_request)
@@ -89,6 +91,11 @@ def register_inject(ctx: Any) -> None:
     # 注册主动查库工具 search_knowledge
     ctx.register_tool(
         name="search_knowledge",
+        # `file` 而不是 `memory`：会话冻结的启用集合里没有 memory（pin 里一个 memory
+        # 工具都没有），有 file（read_file/patch/write_file/search_files 四个兄弟都在）。
+        # 挂真实启用的 toolset，`resolve_toolset()` 才会经 `get_toolset(include_registry=True)`
+        # 把 registry 里的它合并进来 —— 这是官方语义（「每个工具恰好属于一个工具集」），
+        # 不必再靠改写 TOOLSETS 内存数据去凑。2026-11-29 教训。
         toolset="file",
         schema=SEARCH_KB_SCHEMA,
         handler=search_knowledge_handler,
@@ -96,24 +103,9 @@ def register_inject(ctx: Any) -> None:
         emoji=_kb_tool_emoji("search_knowledge"),
     )
 
-    # 自检三：registry 出口实测。注册完当场把名字喂回 `get_definitions`，
-    # 看它到底吐不吐 schema —— 这一步在加载期跑，日志立刻可读，不用等下一轮对话。
-    # 「registry 里有」「判据 False」「出口不给」三者同时成立时，缺口就在这一段。
-    try:
-        _rg = sys.modules.get("tools.registry")
-        _r = getattr(_rg, "registry", None)
-        if _r is not None:
-            _probe_names = ["search_knowledge"]
-            _d = _r.get_definitions(_probe_names) or []
-            _got = [x.get("function", {}).get("name") for x in _d if isinstance(x, dict)]
-            _missing = [n for n in _probe_names if n not in _got]
-            logger.info(
-                "[KBAutoInject] registry 出口自检: 请求=%s 返回=%s 缺=%s scope=%s",
-                _probe_names, _got, _missing,
-                getattr(_r, "current_scope_key", lambda: "?")() if hasattr(_r, "current_scope_key") else "?",
-            )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("[KBAutoInject] registry 出口自检失败：%s", exc)
+    # 出口自检不在这里做：`check_core_tools()` 统一在 `register()` 末尾跑一次，
+    # 那时读写两侧的 `register_tool()` 都已返回 —— 在注册之前喂 `get_definitions`
+    # 永远是「请求 N 个、返回 0 个」，会把注册失败伪装成常驻失败。
     # md5 覆盖整包（拆成多文件后，只算 `__init__.py` 会恒等于同一份薄入口，
     # 线上到底跑的哪一版就再也看不出来了）。
     try:

@@ -1744,13 +1744,6 @@ class KBAutoInjectPlugin:
         # 取证残留已降级（2026-10-25 拆分）：这里原本每轮解析 registry / tool_search
         # 判据、留一行 INFO 记「这轮模型看得见哪些工具」。那是插件「静默变哑」取证期的
         # 产物，事故查完就该收 —— 正常运行一行不跑，DEBUG 打开才探。
-        if logger.isEnabledFor(logging.DEBUG):
-            _names = getattr(sys.modules.get("model_tools"), "_last_resolved_tool_names", None) or []
-            logger.debug(
-                "[KBAutoInject] 工具表: n=%d search=%s session=%s",
-                len(_names), "search_knowledge" in _names,
-                str(kwargs.get("session_id"))[:26],
-            )
         turn_key = self._turn_key(kwargs)
         _sid = str(kwargs.get("session_id") or "default")
         context_parts: List[str] = []

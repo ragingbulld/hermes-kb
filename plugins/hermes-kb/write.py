@@ -428,16 +428,18 @@ def _h1_titles_in_file(p: str) -> list[str]:
     return out
 
 
-def _dedup_check(title: str, body: str) -> tuple[bool, list[dict], str]:
+def _dedup_check(title: str, body: str) -> tuple[list[dict], str]:
     """写卡前硬查重。
 
-    Returns ``(is_duplicate, hits, note)``。hits 为超阈命中，note 为查重结论说明。
+    Returns ``(hits, note)``。hits 为超阈命中（空 = 无同题卡），note 为查重结论说明。
+    早先还多返回一个 ``is_duplicate``，它恒等于 ``bool(hits)`` —— 同一个判断有两种
+    说法，调用方得在串起来的两处同时相信，删掉。
     查重 query 用「标题 + 正文前 600 字」—— 实测这个组合对同事故卡的召回最好
     （全文会稀释，只用标题则信息太少）。
     """
     eng = _get_engine()
     if not eng:
-        return False, [], "查重引擎不可用，已放行（fail-open）"
+        return [], "查重引擎不可用，已放行（fail-open）"
 
     query = f"{title}\n{body[:DUP_QUERY_BODY_CHARS]}"
     try:
@@ -452,7 +454,7 @@ def _dedup_check(title: str, body: str) -> tuple[bool, list[dict], str]:
         )
     except Exception as e:
         logger.warning("[KBWrite] dedup search failed: %s", e)
-        return False, [], f"查重检索异常（{e}），已放行"
+        return [], f"查重检索异常（{e}），已放行"
 
     # 同一张卡会被切成多个 chunk：**按文件聚合成一条**，取 max(rerank) 与 max(rrf)。
     # 不能「碰巧先出现哪块就用哪块的分」—— 实测同一张卡两块分能差到跨过 0.85 门槛，
@@ -548,7 +550,7 @@ def _dedup_check(title: str, body: str) -> tuple[bool, list[dict], str]:
             "[KBWrite] dedup: %d candidate(s) lacked rerank_score (reranker down?); "
             "threshold gate skipped for them", unscored,
         )
-    return bool(hits), hits, note
+    return hits, note
 
 
 def _distinct_roots(filename: str) -> list[str]:
@@ -587,8 +589,14 @@ def _write_dual_root(filename: str, content: str) -> tuple[bool, str, str]:
         os.replace(tmp, p)
 
     md5 = hashlib.md5(data).hexdigest()
-    if not all(hashlib.md5(open(p, "rb").read()).hexdigest() == md5 for p in targets):
-        return False, os.path.join(REFLECTIONS_INBOX_DIR, filename), md5
+    for p in targets:
+        # 卡是几百 KB 级，分块读只增加行数不加收益。用 with 不是为了「防泄漏」——
+        # CPython 的引用计数在表达式求值结束就回收了临时 file 对象（实测 300 次
+        # fd 4→4，即使 gc.disable()）——而是把关闭点写在代码里，不依赖求值顺序
+        # 和解释器实现。
+        with open(p, "rb") as f:
+            if hashlib.md5(f.read()).hexdigest() != md5:
+                return False, os.path.join(REFLECTIONS_INBOX_DIR, filename), md5
     return True, os.path.join(REFLECTIONS_INBOX_DIR, filename), md5
 
 
@@ -1433,9 +1441,11 @@ def save_reflection_handler(args: dict, **kw: Any) -> str:
     if not title or not body:
         return json.dumps({"success": False, "error": "title 与 body 均不能为空"}, ensure_ascii=False)
 
-    is_dup, hits, note = _dedup_check(title, body)
+    # force=true 的意思就是「我知道有同题卡，仍要新建」——此时检索结果必然被丢弃，
+    # 白跑一次语义检索（几百 ms，含 rerank）。只有会拿它做判断时才查。
+    hits, note = ([], "force=true，未查重") if force else _dedup_check(title, body)
 
-    if is_dup and not force:
+    if hits:
         if JUDGE_MODE:
             best = hits[0]
             cands = []
@@ -1516,8 +1526,17 @@ def save_reflection_handler(args: dict, **kw: Any) -> str:
     # 不是「试试还有没有下一层」。异类前缀（kind 不同）原样保留，不越权。
     title = re.sub(rf"^(?:\[{re.escape(kind)}\]\s*)+", "", title).strip()
 
-    stamp = time.strftime("%Y-%m-%d-%H%M")
-    filename = f"{stamp}-{_slugify(title)}.md"
+    # 文件名不带日期：时间已经由 `file_records.first_seen` 记着，read_file 出口的
+    # `kb_card` 会印「记于 …」。文件名只负责两件事：**唯一**、**稳定**。
+    #   - slug 会被截到 60 字符、非法符号全折成下划线，长标题之间会撞名；
+    #   - 8 位 hash 取 `kind + title` 的 md5 前缀：同题重写 → 同名（覆盖即幂等，
+    #     旧卡该走 edit_reflection_card），不同题几乎不可能撞。
+    # 先算 digest 再拼。别写成「外层 f-string 里嵌一个带 `\x00` 的 f-string」：
+    # 那是 PEP 701（3.12+）才允许的语法，gateway 侧若跑 3.11，整份 write.py
+    # import 时就 SyntaxError —— 不是某个工具坏，是四个工具连同全部 hook 一起
+    # 静默消失（2026-09-22 栽过一次，2026-11-29 又踩回来）。
+    digest = hashlib.md5(f"{kind}\x00{title}".encode("utf-8")).hexdigest()[:8]
+    filename = f"{_slugify(title)}_{digest}.md"
     tag_line = ""
     if isinstance(tags, list) and tags:
         tag_line = "tags: [" + ", ".join(str(t) for t in tags) + "]\n"
@@ -1673,22 +1692,16 @@ CORE_TOOL_NAMES = (
 )
 
 
-def _patch_toolsets_core() -> None:
-    """把三条反思卡工具注入核心工具集（lancedb-kb-auto-inject 同款做法，幂等 + 防御）。"""
-    try:
-        import toolsets
-        core = getattr(toolsets, "_HERMES_CORE_TOOLS", None)
-        if isinstance(core, list):
-            for name in CORE_TOOL_NAMES:
-                if name not in core:
-                    core.append(name)
-            logger.info("[KBWrite] injected %s into _HERMES_CORE_TOOLS",
-                        ", ".join(n for n in CORE_TOOL_NAMES if n in core))
-        else:
-            logger.warning("[KBWrite] toolsets._HERMES_CORE_TOOLS 不可用（类型 %s），跳过注入。"
-                           "工具仍可通过 tool_search 找到。", type(core).__name__)
-    except Exception as e:
-        logger.warning("[KBWrite] could not patch toolsets: %s", e)
+def _pin_core_tools() -> None:
+    """写侧三条工具常驻：名单在这里，实现在 `pin.py`（与读侧共用同一份）。
+
+    以前这里自己 `import toolsets` 再 append —— 只做到「进核心名单」，漏了
+    「进各 toolset 的 bundle / 剔除平台门控块 / 清两层缓存 / 自检」，比读侧少 5 件事，
+    而且逻辑重复两份。
+    """
+    from .pin import pin_core_tools
+
+    pin_core_tools(CORE_TOOL_NAMES, label="KBWrite")
 
 
 # ── 独立 SOP-only fork（与 Hermes 原生 skill/memory review 完全分离） ──────────
@@ -1745,7 +1758,7 @@ RECEIPT_SEC_MAX = int(os.environ.get("KB_WRITE_RECEIPT_SEC_MAX") or RECEIPT_TITL
 _PENDING_RECEIPTS: list = []
 _PENDING_RECEIPTS_LOCK = threading.Lock()
 RECEIPT_QUEUE_TTL = float(os.environ.get("KB_WRITE_RECEIPT_TTL") or "1800")
-STATE_DB_PATH = os.environ.get("KB_WRITE_STATE_DB") or "/root/.hermes/state.db"
+STATE_DB_PATH = os.environ.get("KB_WRITE_STATE_DB") or os.path.expanduser("~/.hermes/state.db")
 _RECEIPT_CHAT_KEY_CACHE: dict = {}
 
 # SOP 回执前缀。刻意不复用原生 i18n 模板 display.review.summary_callback
@@ -2472,7 +2485,7 @@ REFLECTION_RULES = "## 知识库记录与维护\n\n" + REFLECTION_CONTENT_POLICY
 
 def register_write(ctx: Any) -> None:
     _install_tool_labels()
-    _patch_toolsets_core()
+    _pin_core_tools()
     _patch_sop_fork()
     _patch_review_notify_tools()
     try:
@@ -2488,7 +2501,7 @@ def register_write(ctx: Any) -> None:
         # get_tool_definitions(enabled_toolsets=["memory","skills"])，靠
         # resolve_toolset(..., include_registry=True) 从 registry 反查该 toolset
         # 下注册的工具。用非法名（如 "knowledge"）会让 fork 看不到本工具。
-        toolset="memory",
+        toolset="file",  # 同 inject.py：会话真有 file，没有 memory
         schema=SAVE_REFLECTION_SCHEMA,
         handler=save_reflection_handler,
         check_fn=lambda: True,
@@ -2498,7 +2511,7 @@ def register_write(ctx: Any) -> None:
     # 主线程与 SOP 收尾复查共用三条工具及精确匹配、路径、标题保护。
     ctx.register_tool(
         name="edit_reflection_card",
-        toolset="memory",
+        toolset="file",  # 同 inject.py：会话真有 file，没有 memory
         schema=EDIT_REFLECTION_SCHEMA,
         handler=edit_reflection_card_handler,
         check_fn=lambda: True,
@@ -2508,7 +2521,7 @@ def register_write(ctx: Any) -> None:
     )
     ctx.register_tool(
         name="delete_reflection_card",
-        toolset="memory",
+        toolset="file",  # 同 inject.py：会话真有 file，没有 memory
         schema=DELETE_REFLECTION_SCHEMA,
         handler=delete_reflection_card_handler,
         check_fn=lambda: True,

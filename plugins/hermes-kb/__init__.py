@@ -80,6 +80,15 @@ def register(ctx: Any) -> None:
             exc, exc_info=True,
         )
 
+    # 常驻对账统一在这里跑一次 —— 时机是铁律：必须晚于两侧 `register_tool()`，
+    # 否则 registry 出口那一条永远是「请求 N 个、返回 0 个」，把注册失败伪装成常驻失败。
+    try:
+        from .pin import check_core_tools
+
+        check_core_tools(label="hermes-kb")
+    except Exception as exc:  # noqa: BLE001
+        logger.error("[hermes-kb] 常驻对账异常：%s", exc, exc_info=True)
+
     _md5, _lines, _mods = _fingerprint()
     # `code md5=` 这个字面是 plugin_health_watchdog 的「改动是否已装载」判据，
     # 形态跟合并前两个插件各自那一行保持一致，别改格式。
