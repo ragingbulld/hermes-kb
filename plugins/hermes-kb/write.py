@@ -1229,7 +1229,7 @@ def edit_reflection_card_handler(args: dict, **kw: Any) -> str:
             _recent_writes[base] = {"title": card_title, "path": p1, "ts": time.time()}
 
         _clean_card = _smart_truncate(_clean_card_title_for_receipt(card_title or base), RECEIPT_TITLE_MAX)
-        _clean_sec = _smart_truncate(st, 40)
+        _clean_sec = _smart_truncate(st, RECEIPT_SEC_MAX)
         receipt = f"已补充《{_clean_card}》· {_clean_sec}"
         if SOP_RECEIPT_ENABLED and not _in_review_fork_thread():
             _enqueue_receipt_for_kw(f"{SOP_RECEIPT_PREFIX}{receipt}", kw)
@@ -1727,6 +1727,12 @@ SOP_FORK_DRAIN_BUDGET = float(os.environ.get("KB_WRITE_SOP_FORK_DRAIN_BUDGET") o
 # 2026-11-26：48 → 96。原来的 48 会把「…导出为中文 PDF：…」剁成「…导出为中文 P…」，
 # 卡名认不出来；多卡汇总是每卡独占一行，放宽不影响刷屏。
 RECEIPT_TITLE_MAX = int(os.environ.get("KB_WRITE_RECEIPT_TITLE_MAX") or "96")
+
+# 回执里**小节名**的最大显示长度。2026-11-29：insert 分支原来硬编码 40，
+# 把「optional extra 缺失不是『依赖缺失』…」这类小节剁在半句，截图问「标题
+# 怎么省略了」。小节名是作者亲手写的结构信息（常含英文术语与引号），和卡名
+# 一样不该硬切，故与 RECEIPT_TITLE_MAX 同口径；要更短/更长用环境变量调。
+RECEIPT_SEC_MAX = int(os.environ.get("KB_WRITE_RECEIPT_SEC_MAX") or RECEIPT_TITLE_MAX)
 
 # SOP 回执待发队列：fork 侧只入队，由下一轮 finalize_turn 同步冲刷后才真正投递。
 # （迟到的回执会被网关的 generation 门控静默丢弃，详见 _drain_pending_receipts。）
