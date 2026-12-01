@@ -321,9 +321,13 @@ class _VectorStore:
             return self._ids[cand], scores[cand]
 
     def compact(self):
-        """把 tombstone 行真正移出，返回回收的槽位数。"""
+        """把 tombstone 行真正移出，返回回收的槽位数。
+
+        带比例阈值：为几个槽位拷整张矩阵不值当（实测回收 6 个槽位花 81.2ms、
+        拷 303MB）。小库攒到 1000 行、大库攒到 10% 才压实。
+        """
         with self._lock:
-            if self._tomb == 0:
+            if self._tomb < max(1000, self._size // 10):
                 return 0
             n = self._size
             m = self._alive[:n]
@@ -356,6 +360,8 @@ class KBEngine:
 
     # 切词口径版本。改了 _fts_tokens 的切法就必须 +1，_init_db 据此重建 fts。
     _FTS_TOKENIZER_VERSION = 2
+    # chunks 删除时同步删 fts 的触发器名（见 _ensure_fts_trigger）
+    _FTS_TRIGGER = "chunks_fts_sync"
 
     # MATCH 表达式里 token 的数量上限：太多会拖慢 FTS 且容易 0 命中。
     # 主路径是 OR + `ORDER BY rank`（bm25 自带加权），所以这里放宽到 32：
@@ -558,6 +564,7 @@ class KBEngine:
                     "[KBEngine] fts migrated to rowid in %.2fs", time.time() - t_mig
                 )
             self._migrate_fts_tokenizer(conn)
+            self._ensure_fts_trigger(conn)
             conn.commit()
 
     def _seed_chunk_times(self, conn) -> int:
@@ -652,8 +659,12 @@ class KBEngine:
                 batch.clear()
         if batch:
             conn.executemany("INSERT INTO fts_next(rowid, bi) VALUES (?,?)", batch)
+        # 触发器动作引用 fts：换表前先摘，新表就位后重建，
+        # 否则 DROP TABLE 后触发器一执行就报 "no such table: fts"。
+        conn.execute(f"DROP TRIGGER IF EXISTS {self._FTS_TRIGGER}")
         conn.execute("DROP TABLE fts")
         conn.execute("ALTER TABLE fts_next RENAME TO fts")
+        self._ensure_fts_trigger(conn)
         conn.execute(
             "INSERT OR REPLACE INTO kb_meta(key, value, updated_at) VALUES(?,?,?)",
             ("fts_tokenizer", str(self._FTS_TOKENIZER_VERSION), time.time()),
@@ -676,6 +687,52 @@ class KBEngine:
             ph = ",".join("?" * len(part))
             conn.execute(f"DELETE FROM fts WHERE rowid IN ({ph})", part)
         return len(ids)
+
+    def _ensure_fts_trigger(self, conn):
+        """把「删 chunks 必删 fts」交给数据库，而不是靠调用方记得配对。
+
+        2026-11-25 之前这条不变量只由代码约定维护：三处 `DELETE FROM chunks`
+        各自先调 `_fts_delete`。历史上有 911 行 fts 孤儿因此长期残留 ——
+        10 月底到 11 月初的多次多段卡重切里，删除那一步失败后无人兜底，
+        而 `optimize_table` 只清失联文件、不查行级差集。
+
+        触发器让任何路径（本模块、手工 sqlite3、将来新写的代码）删 chunks 时
+        都同步清 fts。热路径仍走 `_fts_delete` 批量删（rowid IN，500 一批）：
+        触发器此时在 B 树里查不到行，是空操作，只做兜底。不改表结构。
+        """
+        conn.execute(
+            f"""
+            CREATE TRIGGER IF NOT EXISTS {self._FTS_TRIGGER}
+            AFTER DELETE ON chunks
+            BEGIN
+                DELETE FROM fts WHERE rowid = OLD.id;
+            END
+            """
+        )
+
+    def _prune_orphan_fts(self) -> int:
+        """清掉 fts 里找不到 chunks 正文的孤儿行，返回清掉的条数。
+
+        触发器保证新数据不再产生孤儿；这里清两样东西：触发器建立之前的历史
+        残骸，以及触发器被 DROP、或库被外部工具直改后的漏网。全库差集实测
+        69k 行 0.09s，挂在 6 小时一次的维护线程里成本可忽略。
+        """
+        try:
+            with self._conn() as conn:
+                n = conn.execute(
+                    "SELECT COUNT(*) FROM fts WHERE rowid NOT IN (SELECT id FROM chunks)"
+                ).fetchone()[0]
+                if not n:
+                    return 0
+                conn.execute(
+                    "DELETE FROM fts WHERE rowid NOT IN (SELECT id FROM chunks)"
+                )
+                conn.commit()
+            logger.warning("[KBEngine] pruned %d orphan fts rows", n)
+            return n
+        except Exception as e:
+            logger.warning("[KBEngine] _prune_orphan_fts error: %s", e)
+            return 0
 
     # ---------------------------------------------------------- FTS 切词工具
     @classmethod
@@ -808,7 +865,8 @@ class KBEngine:
     def _vectors_stale(self) -> bool:
         """磁盘上的库比内存向量新，就返回 True。**只读，不改状态。**
 
-        watcher 是独立进程，它写库时本进程的内存向量不会自己更新。
+        watcher 是独立进程（``hermes_kb/daemon.py``），它写库时本进程的内存向量
+        不会自己更新。
 
         判据选用行数 + MAX(updated_at)，绕开了两个坑：
         - ``PRAGMA data_version``：实测在 WAL 模式下跨连接提交后纹丝不动
@@ -849,14 +907,42 @@ class KBEngine:
             self._db_state = None
 
     def _append_vectors(self, ids, vecs):
-        if ids:
+        if not ids:
+            return
+        # 未加载就不维护：_load_vectors() 会从库里全量重建，这里的增量纯属白占。
+        # daemon 只写不查，旧实现让它的镜像单调累积、永不压实（6h 维护线程的
+        # compact 因 loaded=False 线上跑过 0 次）。
+        if self._vs.loaded:
             self._vs.append(ids, vecs)
-            self._ack_db_state()
+            self._vs_compact_if_needed()
+        self._ack_db_state()
 
     def _remove_vectors(self, ids):
-        if ids:
+        if not ids:
+            return
+        # 同理：loaded=False 时镜像里没有历史基线，remove 无从谈起。
+        if self._vs.loaded:
             self._vs.remove(ids)
-            self._ack_db_state()
+            self._vs_compact_if_needed()
+        self._ack_db_state()
+
+    def _vs_compact_if_needed(self) -> int:
+        """谁维护谁压实：把 tombstone 回收挂在写入/删除路径上。
+
+        原设计挂在 ``optimize_table()`` 的 6h 线程，而那个线程跑在只写的 daemon
+        里，``self._vs.loaded`` 永远 False —— 逻辑写了，线上执行 0 次。阈值在
+        ``_VectorStore.compact()`` 内部，这里只负责记账。
+        """
+        if not self._vs.loaded:
+            return 0
+        freed = self._vs.compact()
+        if freed:
+            st = self._vs.stats()
+            logger.info(
+                "[KBEngine] vector store compacted: freed %d slots, %d alive, %.1f MB matrix",
+                freed, st["size"], st["matrix_mb"],
+            )
+        return freed
 
     # ------------------------------------------------------- embedding / rerank
     def compute_embedding(self, text: str, abort=None) -> list:
@@ -2082,19 +2168,19 @@ class KBEngine:
             "indices_optimized": False,
             "cleaned": False,
             "pruned_dead_files": 0,
+            "pruned_orphan_fts": 0,
             "rows": 0,
             "error": None,
         }
         try:
             stats["pruned_dead_files"] = self.reconcile_and_prune_dead_files()
-            # tombstone 攒够了在这里一次性收拾（6 万行删 1.5 万实测 51ms）
+            # fts 孤儿：触发器管新数据，这里清历史残骸与外部直改的漏网
+            stats["pruned_orphan_fts"] = self._prune_orphan_fts()
+            # tombstone 攒够了在这里一次性收拾（阈值在 compact 内部，碎压实直接退出）
             if getattr(self, "_vs", None) is not None and self._vs.loaded:
-                freed = self._vs.compact()
+                freed = self._vs_compact_if_needed()
                 if freed:
                     stats["vector_compacted"] = freed
-                    logger.info(
-                        "[KBEngine] vector store compacted, reclaimed %d slots", freed
-                    )
             with self._conn() as conn:
                 conn.execute("PRAGMA optimize")
                 conn.execute("INSERT INTO fts(fts) VALUES('optimize')")

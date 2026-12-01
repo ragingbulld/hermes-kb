@@ -181,7 +181,18 @@ SAVE_REFLECTION_SCHEMA = {
         "properties": {
             "title": {
                 "type": "string",
-                "description": "能辨认目标对象和主题的标题，便于日后检索。",
+                "description": (
+                    "能一眼认出「哪个对象、什么现象」的短标题，≤30 字，但**至少含 2 个可抄的标识符**"
+                    "（产品名 / 模块 / 配置键 / 文件名 / 报错原文）——查库的人是照着标题抄词检索的，"
+                    "短而空（如「回调失败」）比长而全更糟。第一个词就写标识符，"
+                    "不要写方括号分类前缀——`kind` 会自动加，别重复写。"
+                    "标题只回答「这是什么问题」，不回答「结论是什么」：根因、判断、版本号、命令、"
+                    "报错原文都放正文和 tags，因为结论会过期而标题改不动。"
+                    "正例 `xiaomi_home OAuth 回调解析失败`；"
+                    "反例 `HA 装官方米家集成 xiaomi_home：OAuth 回调写死 homeassistant.local，"
+                    "Docker 部署解析不到 → 宿主机发 mDNS 别名` —— 正文全塞进标题，"
+                    "文件名被截在 `…homeassistant.local_Docker`，后半句全丢。"
+                ),
             },
             "body": {
                 "type": "string",
@@ -194,7 +205,11 @@ SAVE_REFLECTION_SCHEMA = {
             "tags": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "可选标签。",
+                "description": (
+                    "5~8 个检索标识符，承接标题放不下的线索：产品名、模块、命令、字段名、"
+                    "报错原文、版本号。别只写「配置」「问题」这种哪张卡都有的词——"
+                    "日后靠它把这张卡捞回来。"
+                ),
             },
             "force": {
                 "type": "boolean",
@@ -1898,7 +1913,12 @@ def _publish_sop_summary(agent: Any, actions: list) -> None:
 _RECEIPT_ATOM_RE = re.compile(
     r"(?:已沉淀反思卡|已新建反思卡|已修改反思卡|已删除反思卡|已删除卡内片段|已补充)"
     r"《([^》]+)》"
-    r"(?:\s*·\s*((?!(?:已沉淀|已新建|已修改|已删除|已补充))[^·《》]*\S))?"
+    # 2026-11-30：原来把 `\s*·\s*` 放在断言外面，`\s*` 会回溯到 0，让捕获组从
+    # 分隔符后的**空格**起头 —— 断言只看了空格，"已沉淀反思卡《" 就被当小节抓走，
+    # 渲染成 `- 删除整卡「已沉淀反思卡《」`（实测 10:37 那条回执）。
+    # 现在：断言前先吃空格并连看整体；小组节尾部也禁止 《》 —— 旧版结尾那个 `\S`
+    # 允许匹配 《，正是它把下一个动作词的开引号吃了。
+    r"(?:\s*·(?!\s*(?:已沉淀|已新建|已修改|已删除|已补充))([^·《》]*[^\s·《》]))?"
 )
 
 _KIND_LABEL = {
@@ -1959,7 +1979,23 @@ def _render_receipt_digest(receipts: list) -> str:
             if card not in grouped:
                 grouped[card] = []
                 order.append(card)
-            grouped[card].append((_KIND_LABEL.get(verb, verb), sec))
+            # 2026-11-30：同一件事会被上报两份 —— handler 的 `已删除反思卡《A》`
+            # 和 fork 汇总的 `已删除反思卡《A》 · 已沉淀反思卡《B》`。修好正则之后
+            # 两者都能解析，于是同一张卡出现两行「新建」「新建「对象与位置」」。
+            # 同一动作只差「有没有小节名」就合并成带小节的那条；两条小节都不同
+            # （真改了两个小节）才各留一行。
+            label = _KIND_LABEL.get(verb, verb)
+            acts = grouped[card]
+            for idx, (v, s) in enumerate(acts):
+                if v != label:
+                    continue
+                if s == sec:
+                    break
+                if not s or not sec:
+                    acts[idx] = (label, s or sec)
+                    break
+            else:
+                acts.append((label, sec))
         if not hit and text.strip():
             key = ("", text.strip(), "")
             if key not in seen:
