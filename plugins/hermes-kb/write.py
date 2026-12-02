@@ -52,8 +52,14 @@ TOOL_EMOJI = {
 }
 
 # ── KB 规约路径（与 hermes-kb-reflection 保持一致，双根镜像） ──────────────────
-REFLECTIONS_INBOX_DIR = "/srv/hermes-kb-inbox/reflections"
-LOCAL_KB_REFLECTIONS_DIR = "/root/knowledge_base/reflections"
+# 开源仓库版：路径不写死，由部署方用环境变量指定。生产环境里两处可指向同一个
+# inode（一个根是另一个的软链，2026-11-05 起双根同实体）。
+REFLECTIONS_INBOX_DIR = os.environ.get(
+    "KB_REFLECTIONS_INBOX_DIR", os.path.expanduser("~/hermes-kb-inbox/reflections")
+)
+LOCAL_KB_REFLECTIONS_DIR = os.environ.get(
+    "KB_REFLECTIONS_LOCAL_DIR", os.path.expanduser("~/hermes-kb-inbox/reflections")
+)
 
 # ── 查重阈值 ──────────────────────────────────────────────────────────────────
 # 实测该拦的同事故卡全在 0.92 以上；0.85 留出余量，避免误杀「同为 CCH 排障
