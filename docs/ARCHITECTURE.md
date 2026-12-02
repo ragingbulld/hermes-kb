@@ -207,7 +207,7 @@ def _install_schema_guard():
         return orig_dispatch(self, name, args, *pos_args, **kwargs)
 ```
 
-对豁免工具（`read_file`、`search_knowledge` 等本身就在读库的）不加这个字段。
+对豁免工具（`read_knowledge`、`search_knowledge` 等本身就在读库的）不加这个字段。
 
 ### 单池归一 + 轮作用域去重
 
@@ -219,7 +219,7 @@ def _install_schema_guard():
 模型主动查      →  [4] 卡片D              （同一个池子，编号接着数）
 ```
 
-模型在清单里看到的 `[3]`，`read_file` 一定拿得到——因为编号就是它这轮的真实索引。这是「标题清单」方案能成立的前提。
+模型在清单里看到的 `[3]`，`read_knowledge` 一定拿得到——因为编号就是它这轮的真实索引。这是「标题清单」方案能成立的前提。
 
 ### Fail-open
 

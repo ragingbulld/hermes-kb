@@ -142,7 +142,7 @@ print(f"噪声块  分数：中位={sorted(scores_miss)[len(scores_miss)//2]:.4f
 
 ### 怎么量注入有用率
 
-最笨也最有效的办法：跑一天，翻日志，人工数「这次注入的卡，模型有没有真的去 read_file 它」。
+最笨也最有效的办法：跑一天，翻日志，人工数「这次注入的卡，模型有没有真的去 read_knowledge 它」。
 
 ```bash
 # 从日志里抽注入记录
@@ -151,7 +151,7 @@ journalctl -u hermes-gateway --since "24 hours ago" --no-pager \
 wc -l /tmp/injections.log
 ```
 
-然后随机抽 20 条，看模型下一轮有没有 `read_file` 对应路径。有用率低于 30% 说明阈值偏低或检索词写法有问题。
+然后随机抽 20 条，看模型下一轮有没有 `read_knowledge` 对应路径。有用率低于 30% 说明阈值偏低或检索词写法有问题。
 
 ---
 

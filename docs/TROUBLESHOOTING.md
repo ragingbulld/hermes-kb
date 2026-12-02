@@ -317,7 +317,7 @@ print('向量统计:', e.vector_stats())
 
 | 原因 | 表现 | 修法 |
 |---|---|---|
-| 注入的是标题清单，模型没去 read_file | 模型说「我没有这个信息」 | 在系统提示里明确：看到 `<knowledge-base-titles>` 要 read_file |
+| 注入的是标题清单，模型没去 read_knowledge | 模型说「我没有这个信息」 | 在系统提示里明确：看到 `<knowledge-base-titles>` 要 read_knowledge |
 | 卡本身写得烂 | 模型读了但没用上 | 改进卡片质量，见 CARD-FORMAT.md |
 | 注入位置在末尾，被长上下文淹没 | 上下文很长时失效 | 减少单轮上下文，或提高注入优先级 |
 | 检索词不对 | 注入的是无关卡 | 见 TUNING.md 第 4 节 |
