@@ -109,7 +109,7 @@ ensure_hermes_kb_importable()
 # 唯一的元参数：每一次工具调用都要写，本插件用它取知识库检索词，动手前剥掉。
 # 曾经还有 kb_open / kb_keep 两个兄弟参数 + 「一条调用只能写一个」的单槽闸门，
 # 后来又有一个专门的 open_knowledge 展开工具 —— 全都删了：清单里直接给
-# `read_file` 现成的行号，正文由 read_file 取，插件既不需要第二个工具，
+# 读卡工具现成的行号，正文由它取，插件既不需要第二个工具，
 # 也不需要持有任何一块原文。
 KB_FIELD = "kb_query"
 
@@ -451,6 +451,7 @@ PROTOCOL_PROMPT = "\n\n".join((
     QUERY_WRITING_GUIDE,
     QUERY_WRITING_EXAMPLES,
     KB_QUERY_REQUIREMENT,
-    "检索有新结果时，标题清单会附在这条工具结果后。正文按清单给出的绝对路径和行号用 `read_file` 读取。\n"
+    "检索有新结果时，标题清单会附在这条工具结果后。正文按清单给出的绝对路径和行号"
+    "用 `read_knowledge` 读取（它读服务器本地，不经过执行后端）。\n"
     "经 `tool_call` 桥调用时，`kb_query` 写在 `calls[].arguments` 内层。",
 ))

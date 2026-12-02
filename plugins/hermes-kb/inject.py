@@ -20,6 +20,7 @@ from typing import Any
 from .guard import _install_schema_guard
 from .plugin_class import KBAutoInjectPlugin, plugin_instance
 from .plugin_common import logger
+from .read import READ_KB_SCHEMA, read_knowledge_handler
 from .registration import SEARCH_KB_SCHEMA, search_knowledge_handler
 from .pin import pin_core_tools
 from .sandbox import install_sandbox_rpc_scope, install_stub_kb_query_tolerance
@@ -39,7 +40,10 @@ _KB_TOOL_EMOJI_FALLBACK = {"search_knowledge": "📇"}
 
 # 读侧常驻名单。写侧三条在 `write.py::CORE_TOOL_NAMES`，两边各自 pin、共用一份
 # 实现 —— 失败域仍然隔离（读侧抛错不影响写侧），但不再有两份逻辑。
-_CORE_TOOLS = ("search_knowledge",)
+#
+# `read_knowledge` 跟着常驻：它是清单的读半边。后端切到远端后 `read_file` 读的是
+# 那台机器，清单给了服务器的路径却打不开 —— 只在需要时才有入口等于没有。
+_CORE_TOOLS = ("search_knowledge", "read_knowledge")
 
 
 def _kb_tool_emoji(tool_name: str) -> str:
@@ -77,8 +81,8 @@ def register_inject(ctx: Any) -> None:
     ctx.register_hook("pre_llm_call", plugin_instance.handle_pre_llm_call)
     ctx.register_middleware("llm_request", plugin_instance.handle_llm_request)
 
-    # 读正文时补一行「这张卡什么时候写的」。只在 `read_file` 命中**索引内文件**
-    # 时动手（判据是 `file_records` 里有没有这个路径），别的工具与普通文件原样放行。
+    # 读正文时补一行「这张卡什么时候写的」。只认 `read_knowledge`（`READ_TOOL`），
+    # 判据是 `file_records` 里有没有这个路径；别的工具与普通文件原样放行。
     # 单独包一层：老版本 Hermes 没有这个钩子时注册会抛，不能把整个插件拖垮 ——
     # 插件加载失败等于注入静默归零（2026-09-30 事故）。
     try:
@@ -101,6 +105,17 @@ def register_inject(ctx: Any) -> None:
         handler=search_knowledge_handler,
         check_fn=lambda: True,
         emoji=_kb_tool_emoji("search_knowledge"),
+    )
+
+    # 读半边：清单给路径，正文从这里取。它与 search_knowledge 同属 `file` 工具集，
+    # 但**不跟随执行后端** —— 后端切到远端后，服务器上的卡只能靠它读到。
+    ctx.register_tool(
+        name="read_knowledge",
+        toolset="file",
+        schema=READ_KB_SCHEMA,
+        handler=read_knowledge_handler,
+        check_fn=lambda: True,
+        emoji=_kb_tool_emoji("read_knowledge"),
     )
 
     # 出口自检不在这里做：`check_core_tools()` 统一在 `register()` 末尾跑一次，

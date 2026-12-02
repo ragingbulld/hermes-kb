@@ -2,7 +2,7 @@
 
 handler 只有十几行 —— 它**不自己检索**，只把 query 丢给 `plugin_instance._inline_menu`。
 这样主动查库和每轮注入走的是同一条管线、同一个池、同一套渲染，
-模型在清单里看到的路径和行号，`read_file` 一定拿得到。
+模型在清单里看到的路径和行号，`read_knowledge` 一定拿得到。
 """
 
 from typing import Any
@@ -15,7 +15,7 @@ SEARCH_KB_SCHEMA = {
     "description": (
         "主动查本地知识库（排障手册、项目文档、配置指南、反思卡等）。"
         "**返回的是一屏标题清单，不是正文**：每行带绝对路径和命中段行号，"
-        "要正文就 `read_file(路径, offset=起行, limit=段行数)` —— 小卡直接整篇读。"
+        "要正文就 `read_knowledge(路径, offset=起行, limit=段行数)` —— 小卡直接整篇读。"
         "它与每次工具调用自带的 kb_query 走同一条管线、同一套渲染。"
     ),
     "parameters": {
@@ -41,7 +41,7 @@ def search_knowledge_handler(args: dict[str, Any], **kw: Any) -> str:
 
     从前这里自己拼一份 JSON（full content 全塞进去），跟注入路径各写一套：
     同一份引擎、两套过滤、两套去重、两套编号 —— 模型在 search_knowledge 里
-    看到的卡，`read_file` 却拿不到行号（那些号在池子里根本不存在）。
+    看到的卡，读卡工具却拿不到行号（那些号在池子里根本不存在）。
     现在它只是「用 query 触发一次检索」的另一种写法，产物就是同一屏清单。
     """
     query = str(args.get("query", "")).strip()

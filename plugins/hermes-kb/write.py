@@ -42,102 +42,18 @@ logger = logging.getLogger("hermes_kb_write")
 # 单 codepoint 字形（ZWJ 序列在 TUI 里宽度会算错），并避开核心已占用的字符：
 #   core 已占用 ── read_file 📖 / write_file ✍️ / skill_manage 📝 / search_files 🔎 / patch 🔧
 #   skills 占用 ── 📚
-# 语义链：📇 翻索引查 → 🗃️ 新卡入库 → ✏️ 改已有卡 → 🗑️ 删卡
+# 语义链：📇 翻索引查 → 📚 读正文 → 🗃️ 新卡入库 → ✏️ 改已有卡 → 🗑️ 删卡
 TOOL_EMOJI = {
     "search_knowledge": "📇",       # 索引卡盒：按语义翻找卡片（搜索侧，见 hermes-kb-auto-inject）
+    "read_knowledge": "📚",         # 书堆：把清单给的坐标展开成正文（读侧，不经过执行后端）
     "save_reflection": "🗃️",        # 卡片盒：把本轮成果作为一张新卡收进去
     "edit_reflection_card": "✏️",   # 铅笔：在已有卡上改字（insert / replace）
     "delete_reflection_card": "🗑️",  # 垃圾桶：删卡（唯一不可恢复的出口）
 }
 
-# ── 工具行的中文名：一个目的，两个出口 ─────────────────────────────────────────
-# 工具行有两套渲染，**都得喂**，否则会出现「日志说好了、上屏还是英文」：
-#
-#   ① 动词前缀路 `gateway/run_turn_progress.py`：先算 `get_tool_verb()`，再拼
-#      `f"{emoji} {verb}{connector}{preview}"`。而 `get_tool_verb()` 只认核心白名单
-#      `_TOOL_VERB_TOOLS`（24 个内置工具），插件工具恒返回 None。
-#   ② 模板路 `BasePlatformAdapter.format_tool_event()`：**不查 verb**，把原始工具名
-#      直接塞进 `gateway.progress.tool_*`（zh 模板 = `'{emoji} {tool}："{preview}"'`）。
-#      QQ / SnowLuma 走的是这条。
-#
-# `register_tool()` 只有 `emoji=`、没有显示名字段，所以插件只能运行时补齐。
-# 三步都在 `_install_tool_labels()` 里，`TOOL_VERB` 是唯一真源（emoji 另有
-# `TOOL_EMOJI`，那是 registry 层的事，与这里无关）。
-TOOL_VERB = {
-    "search_knowledge": ("检索知识库", "search_knowledge"),
-    "save_reflection": ("沉淀反思卡", "save_reflection"),
-    "edit_reflection_card": ("编辑反思卡", "edit_reflection_card"),
-    "delete_reflection_card": ("删除反思卡", "delete_reflection_card"),
-}
-_LABEL_SOURCE = "hermes-kb"
-# 这三个模块都写 `from agent.i18n import t`（**早绑定**）：只换 i18n.t 它们看不见，
-# 必须把这些模块属性一起 rebind，否则 patch 只对 `agent.i18n.t` 直调生效。
-_T_IMPORTERS = ("agent.display", "gateway.platforms.base", "gateway.run_turn_progress")
-
-
-def _install_tool_labels() -> None:
-    """把四个 KB 工具的中文名接进工具行：白名单 + i18n pack + 模板出口。"""
-    try:
-        from agent import display as _display
-        from agent import i18n as _i18n
-        from agent import i18n_layers as _layers
-    except Exception as exc:          # 独立脚本 / 无 gateway 上下文
-        logger.debug("[KBWrite] tool labels skipped: %s", exc)
-        return
-
-    # ① 过白名单门：换新 frozenset，不原地 mutate（插件每次加载再并一次，
-    #    `hermes update` 覆盖不到）
-    names = frozenset(TOOL_VERB)
-    if not names <= _display._TOOL_VERB_TOOLS:
-        _display._TOOL_VERB_TOOLS = _display._TOOL_VERB_TOOLS | names
-
-    # ② 文案：zh 给中文、en 给原名。两种语言都得注册 —— `t()` 未命中返回 **key 本身**，
-    #    只注册 zh 时语言一切到 en 就显示「display.verb.edit_reflection_card」，更糟。
-    if not any(getattr(p, "source", "") == _LABEL_SOURCE for p in _layers._packs):
-        for lang, idx in (("zh", 0), ("en", 1)):
-            _layers.register_pack(
-                lang, "core",
-                {f"display.verb.{k}": v[idx] for k, v in TOOL_VERB.items()},
-                source=_LABEL_SOURCE,
-            )
-
-    # ③ 模板出口：`gateway.progress.tool_*` 的 `{tool}` 都是原始工具名，换成 ② 写进
-    #    pack 的那份文案（不另建表）。判前缀而非枚举 key，免得核心新增模板又漏。
-    if not getattr(_i18n, "_kb_tool_label_patched", False):
-        orig_t = _i18n.t
-
-        def t_labeled(key, lang=None, **kw):
-            tool = kw.get("tool")
-            if (isinstance(tool, str) and tool in TOOL_VERB
-                    and key.startswith("gateway.progress.tool_")):
-                verb = orig_t(f"display.verb.{tool}")
-                if not verb.startswith("display.verb."):   # pack 缺失时别把 key 印上屏
-                    kw["tool"] = verb
-            return orig_t(key, lang, **kw)
-
-        setattr(_i18n, "t", t_labeled)
-        setattr(_i18n, "_kb_tool_label_patched", True)   # 热重载会再走 register，只包一层
-        for mod_name in _T_IMPORTERS:
-            mod = sys.modules.get(mod_name)
-            if mod is not None and getattr(mod, "t", None) is orig_t:
-                setattr(mod, "t", t_labeled)
-
-    # probe 问「此刻真查一遍」：两个出口各打一条，都中文才算真接上
-    logger.info("[KBWrite] tool labels ready (verb=%r, line=%r)",
-                _display.get_tool_verb("edit_reflection_card"),
-                _i18n.t("gateway.progress.tool_preview", emoji="✏️",
-                        tool="edit_reflection_card", preview="卡名"))
-
-
 # ── KB 规约路径（与 hermes-kb-reflection 保持一致，双根镜像） ──────────────────
-# 开源仓库版：路径不写死，由部署方用环境变量指定。生产环境里两处可指向同一个
-# inode（一个根是另一个的软链，2026-11-05 起双根同实体）。
-REFLECTIONS_INBOX_DIR = os.environ.get(
-    "KB_REFLECTIONS_INBOX_DIR", os.path.expanduser("~/hermes-kb-inbox/reflections")
-)
-LOCAL_KB_REFLECTIONS_DIR = os.environ.get(
-    "KB_REFLECTIONS_LOCAL_DIR", os.path.expanduser("~/hermes-kb-inbox/reflections")
-)
+REFLECTIONS_INBOX_DIR = "/srv/hermes-kb-inbox/reflections"
+LOCAL_KB_REFLECTIONS_DIR = "/root/knowledge_base/reflections"
 
 # ── 查重阈值 ──────────────────────────────────────────────────────────────────
 # 实测该拦的同事故卡全在 0.92 以上；0.85 留出余量，避免误杀「同为 CCH 排障
@@ -1213,7 +1129,7 @@ def edit_reflection_card_handler(args: dict, **kw: Any) -> str:
                 return json.dumps({
                     "success": False,
                     "error": "after 锚点在卡里找不到（逐字精确匹配，注意空格/换行/全角半角）。**拒绝退化为插末尾。**",
-                    "hint": "先用 read_file 读该卡取原文片段，再原样填入 after；或省略 after 插到卡末。",
+                    "hint": "先用 read_knowledge 读该卡取原文片段，再原样填入 after；或省略 after 插到卡末。",
                 }, ensure_ascii=False)
             if hits > 1:
                 return json.dumps({
@@ -1289,7 +1205,7 @@ def edit_reflection_card_handler(args: dict, **kw: Any) -> str:
         return json.dumps({
             "success": False,
             "error": "old_string 在卡里找不到（逐字精确匹配，注意空格/换行/全角半角）。",
-            "hint": "先用 read_file 读该卡取原文片段，再原样填入 old_string。",
+            "hint": "先用 read_knowledge 读该卡取原文片段，再原样填入 old_string。",
         }, ensure_ascii=False)
     if hits > 1:
         return json.dumps({
@@ -1509,7 +1425,7 @@ def save_reflection_handler(args: dict, **kw: Any) -> str:
                     f"查重命中 {len(hits)} 张候选，阈值 {DUP_THRESHOLD}；"
                     "title 为卡片标题，section 为命中小节，snippet 是片段；"
                     f"只有前 {JUDGE_H1_IO_N} 个带 confirm_title（整卡删除确认标题）与 h1_count，"
-                    "其余候选要删就先 read_file 抄 H1。读原文后判断。\n"
+                    "其余候选要删就先 read_knowledge 抄 H1。读原文后判断。\n"
                     + REFLECTION_CONTENT_POLICY
                 ),
             }, ensure_ascii=False)
@@ -1541,7 +1457,7 @@ def save_reflection_handler(args: dict, **kw: Any) -> str:
     # 不是「试试还有没有下一层」。异类前缀（kind 不同）原样保留，不越权。
     title = re.sub(rf"^(?:\[{re.escape(kind)}\]\s*)+", "", title).strip()
 
-    # 文件名不带日期：时间已经由 `file_records.first_seen` 记着，read_file 出口的
+    # 文件名不带日期：时间已经由 `file_records.first_seen` 记着，读卡出口的
     # `kb_card` 会印「记于 …」。文件名只负责两件事：**唯一**、**稳定**。
     #   - slug 会被截到 60 字符、非法符号全折成下划线，长标题之间会撞名；
     #   - 8 位 hash 取 `kind + title` 的 md5 前缀：同题重写 → 同名（覆盖即幂等，
@@ -1555,8 +1471,8 @@ def save_reflection_handler(args: dict, **kw: Any) -> str:
     tag_line = ""
     if isinstance(tags, list) and tags:
         tag_line = "tags: [" + ", ".join(str(t) for t in tags) + "]\n"
-    # 卡头不再写「记录时间」：时间已由 `file_records.first_seen` 记着，read_file
-    # 出口的 `kb_card` 会印「记于 …」，正文再抄一遍是冗余 —— 而且手抄的值会跟
+    # 卡头不再写「记录时间」：时间已由 `file_records.first_seen` 记着，
+    # `read_knowledge` 出口的 `kb_card` 会印「记于 …」，正文再抄一遍是冗余 —— 而且手抄的值会跟
     # 引擎记的对不上。老卡里那一行保留（不参与显示，也不影响它们的时间）。
     card = (
         f"# [{kind}] {title}\n\n"
@@ -2195,7 +2111,7 @@ def _sop_fork_worker(agent: Any, messages_snapshot: list) -> None:
 
     与原生 fork 的隔离点：
       - 自己的 prompt（``SOP_FORK_PROMPT``），不碰原生三个变体一个字符；
-      - 自己的工具白名单：三条反思卡工具，外加只读 read_file/search_files；
+      - 自己的工具白名单：三条反思卡工具，外加只读 read_file/read_knowledge/search_files；
       - 自己的线程（``kb-sop-fork``），不占 parent 的 ``_background_review_run`` token，
         不会把原生 review 挤掉，也不会被它的 finish 误关。
     """
@@ -2223,10 +2139,10 @@ def _sop_fork_worker(agent: Any, messages_snapshot: list) -> None:
         _open_drain_ticket(review_agent)
         set_thread_tool_whitelist(
             {"save_reflection", "edit_reflection_card", "delete_reflection_card",
-             "read_file", "search_files"},
+             "read_file", "read_knowledge", "search_files"},
             deny_msg_fmt=(
                 "SOP fork denied non-whitelisted tool: {tool_name}. "
-                "Only reflection card tools and read_file/search_files are allowed. "
+                "Only reflection card tools and read_file/read_knowledge/search_files are allowed. "
                 "Do not retry {tool_name}."
             ),
         )
@@ -2277,7 +2193,7 @@ def _sop_fork_worker(agent: Any, messages_snapshot: list) -> None:
 # 两条都只扫描当前回合（最后一条 role=user 之后），历史回合的调用一律不算。
 
 _READ_ONLY_TOOLS = {
-    "read_file", "search_files", "web_search", "web_extract",
+    "read_file", "read_knowledge", "search_files", "web_search", "web_extract",
     "hindsight_recall", "hindsight_reflect", "search_knowledge",
     "skill_view", "tool_search", "tool_describe",
 }
@@ -2520,7 +2436,6 @@ REFLECTION_RULES = "## 知识库记录与维护\n\n" + REFLECTION_CONTENT_POLICY
 
 
 def register_write(ctx: Any) -> None:
-    _install_tool_labels()
     _pin_core_tools()
     _patch_sop_fork()
     _patch_review_notify_tools()

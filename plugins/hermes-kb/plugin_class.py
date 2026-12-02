@@ -33,6 +33,10 @@ from .plugin_common import (
     scan_heads,
 )
 
+# 读卡的唯一入口。`read_file` 跟着执行后端走，切到远端就打不开库内路径 ——
+# 从两个入口记账只会让「已读」和「记于」各说一套，所以只认这一个名字。
+READ_TOOL = "read_knowledge"
+
 # 检索**一律异步**，出口只有一条：检索跑完把清单攒进待投递槽（`_on_job_done`），
 # 下一次模型请求前由 `llm_request` 中间件贴到最后一条消息尾部（`handle_llm_request`）。
 # 中间件改的是核心 `_safe_copy` 出来的请求副本，**只在这一次调用里生效、不落 state.db** ——
@@ -225,7 +229,7 @@ class KBAutoInjectPlugin:
     #
     # 每一次工具调用都带 kb_query → 检索丢进后台池；清单渲染好排进待投递槽，
     # 下一次模型请求由 `llm_request` 中间件贴进请求副本尾部（改副本，不落 state.db）。
-    # 清单里每行都写着 `read_file` 现成的路径 + 命中段行号，要正文模型自己去读。
+    # 清单里每行都写着读卡工具现成的路径 + 命中段行号，要正文模型自己去读。
     # 插件到此为止，不再持有原文、也没有第二个工具。
 
     @staticmethod
@@ -262,7 +266,7 @@ class KBAutoInjectPlugin:
         """
         return (str(chunk.get("file_path") or ""), cls._card_title(chunk))
 
-    # 整卡行数 / 命中块行号：read_file 的 offset/limit 是按行的，这两个缓存让
+    # 整卡行数 / 命中块行号：读卡工具的 offset/limit 是按行的，这两个缓存让
     # 一屏清单只读一次文件（同一个 file_path 的多块共用）。
     _disk_cache: Dict[str, Tuple[str, int]] = {}
     # 文件的标题骨架（标题行 + 每节起止行），按文件缓存。所有行号推导都查它。
@@ -570,7 +574,7 @@ class KBAutoInjectPlugin:
         return info
 
     def _file_lines(self, file_path: str) -> int:
-        """整卡共几行（`read_file` 的 limit 按行算，字数换算不出行号）。"""
+        """整卡共几行（读卡工具的 limit 按行算，字数换算不出行号）。"""
         return self._disk(file_path)[1] if file_path else 0
 
     def _outline(self, file_path: str) -> Dict[str, Any]:
@@ -640,7 +644,7 @@ class KBAutoInjectPlugin:
     def _locate(
         self, file_path: str, content: str
     ) -> Optional[Tuple[int, int, int, int]]:
-        """``(块起行, 块行数, 节起行, 节行数)`` —— 都是 `read_file` 的现成参数。
+        """``(块起行, 块行数, 节起行, 节行数)`` —— 都是读卡工具的现成参数。
 
         **块起行**：拿块正文前 80 字去原文 `find`。库里存的就是原文切片，实测 10/10 命中
         且起行连续（1/32/46/78/103/126/144/152/170/175）；退一步用该块第一行前 40 字。
@@ -683,7 +687,7 @@ class KBAutoInjectPlugin:
         return (start, seg_lines, sec_start, sec_lines)
 
     def _build_menu(self, chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """过闸门的块 → 一屏标题菜单，每行自带 `read_file` 直接可用的行号。
+        """过闸门的块 → 一屏标题菜单，每行自带读卡工具直接可用的行号。
 
         **一卡一行，落点一处不少**：同一张卡命中多块时全收进 `hits`（每块带自己的
         **完整标题链** + 命中段行范围），渲染层把重复的链前缀合并成一棵树 ——
@@ -738,7 +742,7 @@ class KBAutoInjectPlugin:
                 "card_start": _cs,
                 # False = 上面那两个数是整文件兜底，不是这张卡自己的范围。
                 "span_exact": _span_exact,
-                # 绝对路径：read_file 的唯一入口
+                # 绝对路径：清单唯一的入口
                 "path": fp,
                 # 原始首段（未归一）。兜底时要区分「假 H1」和「文件名回退」：
                 # 后者本来就没有可定位的标题行，改了会跟文件里第一张真卡撞 key。
@@ -1023,11 +1027,11 @@ class KBAutoInjectPlugin:
         return spans
 
     def _render_menu(self, menu: List[Dict[str, Any]]) -> str:
-        """标题清单：卡标题 + 命中小节 + **可直接喂给 `read_file` 的行号**。
+        """标题清单：卡标题 + 命中小节 + **可直接喂给读卡工具的行号**。
 
         刻意不印 gate 分（全挤在 0.99xx，纯噪音）、不印 chunk_id（4 位前缀 36.42% 碰撞）。
 
-        每行给的是 `read_file` 的现成参数，不是给人看的描述：
+        每行给的是读卡工具的现成参数，不是给人看的描述：
         每级都带自己的 `行 a~b`，读整级还是只读命中段，由调用方按任务定。
 
         改成实例方法（原 `@staticmethod`）：画树时要查磁盘标题行算每节的行范围，
@@ -1173,10 +1177,12 @@ class KBAutoInjectPlugin:
         # 抬头只报**卡数**。不印检索词：一屏可能由十几批拼成，各带各的词，
         # 印出来是一串重复的噪声；词本身在每条检索日志里都有 `q=…`，要查查日志。
         head = f"知识库检索到 {len({m['key'] for m in menu})} 个相关知识块。"
+        # 正文一律用 `read_knowledge` 读：它读服务器本地、不经过执行后端。
+        # （`read_file` 跟着后端走，切到远端就打不开这些路径 —— 两套读法没有好处。）
         return (
             "<knowledge-base-titles>\n"
             f"{head}\n"
-            "读法：`read_file(路径, offset=起行, limit=止行-起行+1)`；缩进是小节路径，"
+            "读法：`read_knowledge(路径, offset=起行, limit=止行-起行+1)`；缩进是小节路径，"
             "标「命中段」的那行只是该节的一部分。\n"
             f"{lines}\n"
             "</knowledge-base-titles>"
@@ -1279,7 +1285,7 @@ class KBAutoInjectPlugin:
     def _menu_from_chunks(
         self, query: str, chunks: Any, max_cards: Optional[int] = None
     ) -> str:
-        """已检索好的 chunks → 一屏**标题清单**（含 `read_file` 现成的行号）。
+        """已检索好的 chunks → 一屏**标题清单**（含读卡工具现成的行号）。
 
         与 `_inline_menu` 的唯一差别：检索那一步由调用方先做完。因此本函数**不碰网络**，
         只做本地计算 —— 后台线程的产物在这里印刷，主线程只负责把它贴进请求副本。
@@ -1404,7 +1410,7 @@ class KBAutoInjectPlugin:
 
         清单里不印时间（清单要干净），但 AI 常常**只读命中段**、跳过卡头那行
         「记录时间」—— 于是它对「这条知识是三个月前的」毫无感觉。这里在真正的
-        正文读取出口补上：只认 `read_file` + **库内文件**，别的工具/路径一律
+        正文读取出口补上：只认读卡工具（`READ_TOOL`）+ **库内文件**，别的工具/路径一律
         返回 None（None = 原样放行）。
 
         加的是返回 JSON 里的一个新字段 `kb_card`，**`content` 一个字不碰**：
@@ -1413,7 +1419,7 @@ class KBAutoInjectPlugin:
         # 先记「这张卡本轮读过了」—— 与下面挂时间戳是两件事、互不依赖：
         # 时间戳拿不到（小文件没坐标）也不该影响已读记账。
         self._mark_read(tool_name, args, **kwargs)
-        if tool_name != "read_file" or not isinstance(result, str):
+        if tool_name != READ_TOOL or not isinstance(result, str):
             return None
         # 工具自己失败了（文件不存在 / 权限 / 目录），读到的不可能是正文。
         # `status` 缺失时按成功处理 —— 宁多加一行，不因缺字段就不加。
@@ -1557,14 +1563,14 @@ class KBAutoInjectPlugin:
 
     @staticmethod
     def _read_spans(messages: Any) -> List[Tuple[str, int, int]]:
-        """本轮真读过的「(绝对路径, 起行, 止行)」，只认 `read_file`，只扫最后一个 user 之后。
+        """本轮真读过的「(绝对路径, 起行, 止行)」，只认读卡工具（`READ_TOOL`），只扫最后一个 user 之后。
 
         钩子（`_mark_read`）管「**投过之后**的读」；这里管「**投之前**的读」——
         模型可能先从 `search_knowledge` 的清单里读了卡，而那张卡当时还没进 `_ladder`
         （那条路的 handler 拿不到 `turn_id`，钩子没法提前建格子）。等它第一次被阶梯
         判到时补判一次，就能落到 `_READ`。
 
-        为什么不另存一份账：`read_file` 的 tool_call 本来就在本轮请求里，是既成事实；
+        为什么不另存一份账：读卡的 tool_call 本来就在本轮请求里，是既成事实；
         抄一份等于复制同一事实，还会跟压缩后的历史对不上。只扫**最后一个 user 之后**，
         所以往轮读过的不算 —— 不是永久压制。找不到 user 消息返回空，宁可多贴一次。
         """
@@ -1589,7 +1595,7 @@ class KBAutoInjectPlugin:
                 fn = call.get("function") if isinstance(call, dict) else None
                 if not isinstance(fn, dict):
                     continue
-                if str(fn.get("name") or "").strip() != "read_file":
+                if str(fn.get("name") or "").strip() != READ_TOOL:
                     continue
                 raw_args = fn.get("arguments")
                 if isinstance(raw_args, str):
@@ -1656,7 +1662,7 @@ class KBAutoInjectPlugin:
         勾子没有 messages，算不出 content-hash 兜底键，硬拼出来的 key 两边对不上，
         记了也是白记 —— 那种情况下已读跳过不生效，但绝不误标。
         """
-        if tool_name != "read_file" or not isinstance(args, dict):
+        if tool_name != READ_TOOL or not isinstance(args, dict):
             return
         if str(kwargs.get("status") or "ok").strip().lower() != "ok":
             return
