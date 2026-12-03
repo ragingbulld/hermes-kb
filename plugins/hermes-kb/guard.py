@@ -34,6 +34,24 @@ def _kb_instance():
     mod = sys.modules.get(__name__.rsplit(".", 1)[0] + ".plugin_class")
     return getattr(mod, "plugin_instance", None) or plugin_instance
 
+
+def _strip_meta_args(name: str, args: dict) -> None:
+    """剥掉只给本插件取词的元参数 —— 但 `terminal` 除外。
+
+    `terminal` 带**审批快照**：`terminal_approval_batch.prepare()` 先把参数深拷贝
+    一份，执行前 `validate_prepared_terminal()` 做全等比较，任何中间层改一个键都
+    会判定「批准的不是要跑的那件事」而中止。2026-12-03 实测：同批两条 terminal
+    全报 `Terminal arguments changed after approval preparation`，连 `local + local`
+    也一样 —— 差别就是这里剥掉了 `kb_query`。
+
+    它的 handler 是 `args.get(...)` 逐项取参，多出来的键根本不看。留着比剥了安全。
+    """
+    if name == "terminal":
+        return
+    for key in _STRIP_KEYS:
+        args.pop(key, None)
+
+
 def _install_schema_guard() -> None:
     """给所有工具 schema 注入顶层 kb_query，并在 dispatch 前校验 + 剥离。
 
@@ -156,8 +174,7 @@ def _install_schema_guard() -> None:
         if isinstance(args, dict) and in_sandbox_rpc():
             # execute_code 的 RPC 子调用：整段跳过（理由见 plugin_common.sandbox_rpc_scope）。
             # 只保留剥离 —— 不剥，底层工具会收到它不认识的 kb_query。
-            for key in _STRIP_KEYS:
-                args.pop(key, None)
+            _strip_meta_args(name, args)
             return original_dispatch(self, name, args, *pos_args, **kwargs)
 
         if isinstance(args, dict):
@@ -226,9 +243,7 @@ def _install_schema_guard() -> None:
                     logger.warning(
                         "[KBAutoInject] kb_queue failed (%s): %s", name, exc
                     )
-            # 剥离：元参数只给本插件取词，底层工具不认识它
-            for key in _STRIP_KEYS:
-                args.pop(key, None)
+            _strip_meta_args(name, args)
         return original_dispatch(self, name, args, *pos_args, **kwargs)
 
     ToolRegistry.dispatch = patched_dispatch
