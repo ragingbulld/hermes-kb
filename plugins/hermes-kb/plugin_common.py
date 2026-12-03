@@ -426,7 +426,8 @@ def _content_text(content: Any) -> str:
     return ""
 
 
-# 所有提示面共用写法规则；必填与桥形态另述，避免多份文案互相漂移。
+# 写法规则只在 schema description 里说一遍（它随工具定义每轮下发）；
+# 协议段每轮也付钱，只留 required 管不到的那部分：弃权值会打回、清单怎么读、桥形态。
 QUERY_WRITING_GUIDE = """写清「已知对象＋具体问题」：对象是产品、服务、模块或页面；问题可以是现象、用法或要了解的关系。用自然短句即可，不强制分段或堆满专名。
 从当前对话已明确的上下文补上对象，保留用户原话中有用的描述；报错、字段名、值、命令和版本号原样保留。信息来自当前对话、调用参数、工具返回或已读文件，不猜对象、错误码、根因或卡名。
 首次还没有日志时，用已知对象＋当前问题先检索；对象也未知时保留具体描述，后续取得真实信息再细化。不为凑字段编词，不必先知道答案里的术语。
@@ -438,7 +439,8 @@ QUERY_WRITING_EXAMPLES = """例（对象和字段必须已知，不能照例猜�
 - 已见 RouterOS 字段 → `RouterOS scheduler 的 next-run 为空，run-count=0`
 - 已见自动移除参数 → `traffic-consumer --auto-remove-failed-url 自动移除失败链接`""".strip()
 
-KB_QUERY_REQUIREMENT = "每次需要此字段的工具调用都要填写；空串 / none / null / 无 等弃权值会被打回。"
+#: `required` 只管「这个键有没有」，管不了「值是不是在敷衍」——这条必须留着。
+KB_QUERY_REQUIREMENT = "空串 / none / null / 无 等弃权值会被打回。"
 KB_QUERY_DESCRIPTION = "\n".join((
     "知识库检索词，用来找到与当前问题有关的资料。",
     QUERY_WRITING_GUIDE,
@@ -447,10 +449,8 @@ KB_QUERY_DESCRIPTION = "\n".join((
 ))
 
 PROTOCOL_PROMPT = "\n\n".join((
-    "【工具调用协议：kb_query】\n\n每一次要求此字段的工具调用都要写 `kb_query`，用于查找与当前问题有关的知识。",
-    QUERY_WRITING_GUIDE,
-    QUERY_WRITING_EXAMPLES,
-    KB_QUERY_REQUIREMENT,
+    "【工具调用协议：kb_query】\n\n`kb_query` 用来查找与当前问题有关的知识，"
+    "写法见参数说明；空串 / none / null / 无 等弃权值会被打回。",
     "检索有新结果时，标题清单会附在这条工具结果后。正文按清单给出的绝对路径和行号"
     "用 `read_knowledge` 读取（它读服务器本地，不经过执行后端）。\n"
     "经 `tool_call` 桥调用时，`kb_query` 写在 `calls[].arguments` 内层。",
