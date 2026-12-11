@@ -2265,30 +2265,49 @@ def _payload_of(result):
     return content
 
 
+# 写卡调用「看着成功、实际没落盘」的信号键，命中任一即视为未写入：
+#   - ``error``：真报错；
+#   - ``blocked``：被门禁拦下；
+#   - ``action_required``：查重命中，等 AI 判重（judge_duplicate），卡还没写。
+# 另外 ``success: false`` 一律算失败——有些返回体只给 success 和原因，不带
+# 上面这些键，只认 ``error`` 会把拦截误判成「已写卡」，进而错跳本轮的 fork。
+_WRITE_FAILURE_SIGNALS = ("error", "blocked", "action_required")
+
+
+def _write_succeeded(payload) -> bool:
+    """这次写卡调用是否真的落盘了。"""
+    if isinstance(payload, str):
+        return '"error"' not in payload
+    if not isinstance(payload, dict):
+        return True
+    return payload.get("success") is not False and not any(
+        payload.get(key) for key in _WRITE_FAILURE_SIGNALS
+    )
+
+
+def _is_card_write(name, args) -> bool:
+    """这次调用会不会动磁盘上的卡（``mode=find`` 只读，不算写）。"""
+    if name not in _KB_CARD_WRITE_TOOLS:
+        return False
+    if name != "edit_reflection_card":
+        return True
+    mode = str(args.get("mode") or "").strip().lower()
+    return mode not in ("", "find")
+
+
 def _main_thread_wrote_cards(calls, results) -> bool:
     """本轮主线程是否**成功**写过反思卡。
 
-    三个排除项，都是「看着像写了，其实没写」：
-      - ``mode=find``：只读找卡，磁盘一个字没动；
-      - 没有工具结果：调用被中断，落没落不确定，宁可让 fork 兜一次；
-      - 载荷带 ``error``：卡没改成。
+    没有工具结果说明调用被中断，落没落不确定，宁可让 fork 兜一次。
     """
     for call_id, (name, args) in calls.items():
-        if name not in _KB_CARD_WRITE_TOOLS:
+        if not _is_card_write(name, args):
             continue
-        if name == "edit_reflection_card":
-            mode = str(args.get("mode") or "").strip().lower()
-            if mode in ("", "find"):
-                continue
         result = results.get(call_id)
         if result is None:
             continue
-        payload = _payload_of(result)
-        if isinstance(payload, dict) and payload.get("error"):
-            continue
-        if isinstance(payload, str) and '"error"' in payload:
-            continue
-        return True
+        if _write_succeeded(_payload_of(result)):
+            return True
     return False
 
 
